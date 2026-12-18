@@ -784,6 +784,8 @@
             h('div', { class: 'hint' }, sets.length ? '칠한 칸은 게임에서 그 묶음의 선택지 중 하나가 됩니다. 오른쪽 "변형"에서 선택지 · 무게를 정하고 「🎲 변형 미리보기」로 확인하세요.' : '"+ 묶음"을 눌러 무작위 칸 묶음을 만든 뒤 칸에 칠하세요.'));
         }
         if (zone.length) palette.append(pgroup('zones', '구역 · 입구/출구', '', ...zone));
+        if (drawable && PDM.wfc) palette.append(pgroup('wfc', '자동 생성', '',
+          h('div', { class: 'pal-row' }, h('button', { class: 'btn xs', title: 'Wave Function Collapse 로 동굴 · 방 · 이 맵의 무늬를 배워 지형을 새로 만듭니다 (미리보기 → 적용)', onclick: wfcGenerate }, '🧩 WFC 로 맵 만들기…'))));
         // ⑥ 고급 (기본 접힘) — 자주 쓰지 않는 것 · 되돌리기 어려운 것은 맨 아래 따로
         if (drawable) palette.append(pgroup('adv', '고급', '',
           h('div', { class: 'fl' }, '타일 그림 (' + themeName(themeOf(fl, kind)) + ')'),
@@ -1295,6 +1297,63 @@
           if (copy) r.layers.terrain = copy; if (tilesL) putTiles(r); if (sp && r.layers.spawn) r.layers.spawn = sp; if (rp && r.layers.rand) r.layers.rand = rp;
           if (objs.size) r.objects = (r.objects || []).filter(o => !(o.at && o.at.x != null && objs.has(o.at.y * W + o.at.x)));
         }));
+      }
+      /** WFC 자동 생성 (PDM.wfc) — 미리보기를 보며 씨앗 · 구조 · 장식을 고르고 「적용」하면 지형을 통째로 바꿈 (실행 취소 한 번) */
+      async function wfcGenerate() {
+        const G = PDM.wfc; if (!G) { toast('WFC 생성기를 불러오지 못했습니다', 'bad'); return; }
+        const st = ui.wfc = Object.assign({ structure: 'mixed', decor: true, density: 0.6, seed: (Math.random() * 1e9) | 0, stairs: kind === 'node' }, ui.wfc || {});
+        if (kind !== 'node') st.stairs = false;
+        const s = Math.max(2, Math.min(10, Math.floor(440 / Math.max(W, H))));
+        const cv = h('canvas', { width: W * s, height: H * s, style: { imageRendering: 'pixelated', background: '#111', display: 'block', margin: '6px 0' } });
+        const info = h('div', { class: 'hint' });
+        let result = null;
+        const sampleFromMap = () => {
+          if (!terrain.some(v => v >= 0)) throw new Error('지금 맵에 그린 타일이 없습니다 — 예시로 쓸 무늬를 먼저 그려 주세요');
+          return { w: W, h: H, data: G.fromSpd(terrain) };
+        };
+        const draw = () => {
+          const g = cv.getContext('2d'); g.clearRect(0, 0, cv.width, cv.height);
+          if (!result) return;
+          G.toSpd(result).forEach((v, i) => { const t = PDM.TERRAIN_BY_ID[v]; g.fillStyle = t ? t.color : '#f0f'; g.fillRect((i % W) * s, ((i / W) | 0) * s, s, s); });
+          for (const [i, c] of [[result.info.entrance, '#6ee7ff'], [result.info.exit, '#ff6b6b']]) if (i != null) { g.fillStyle = c; g.fillRect((i % W) * s, ((i / W) | 0) * s, s, s); }
+        };
+        const run = () => {
+          try {
+            const t0 = performance.now();
+            result = G.generate({ width: W, height: H, seed: st.seed, structure: st.structure, decor: st.decor, density: st.density, stairs: st.stairs,
+              sample: st.structure === 'sample' ? sampleFromMap() : null, passable: v => !!(PDM.TERRAIN_BY_ID[v] || {}).pass });
+            const r = result.info, bits = [`${W}×${H}`, `패턴 ${r.patterns || 0}개`, `${Math.round(performance.now() - t0)}ms`];
+            if (r.rooms) bits.push(`방 ${r.rooms}개` + (r.roomsCarved ? ' (고정 실패 → 파냄)' : ''));
+            if (r.joined) bits.push(`굴로 이음 ${r.joined}`); if (r.filled) bits.push(`작은 공간 메움 ${r.filled}`);
+            if (r.fallback) bits.push('⚠ WFC 가 풀리지 않아 단순 동굴로 대신함');
+            if (st.stairs && r.noStairs) bits.push('⚠ 계단을 놓을 바닥이 모자람');
+            info.textContent = bits.join(' · ');
+          } catch (err) { result = null; info.textContent = '만들지 못함: ' + err.message; }
+          draw();
+        };
+        const seedI = h('input', { type: 'number', value: st.seed, style: { width: '120px' }, onchange: () => { st.seed = +seedI.value | 0; run(); } });
+        const reroll = () => { st.seed = (Math.random() * 1e9) | 0; seedI.value = st.seed; run(); };
+        const sel = h('select', { onchange: () => { st.structure = sel.value; run(); } },
+          ...Object.entries(G.STRUCTURES).map(([k, t]) => h('option', { value: k, selected: st.structure === k }, t)));
+        const dens = h('input', { type: 'range', min: 0, max: 100, value: Math.round(st.density * 100), disabled: !st.decor, onchange: () => { st.density = +dens.value / 100; run(); } });
+        const decor = h('input', { type: 'checkbox', checked: st.decor, onchange: () => { st.decor = decor.checked; dens.disabled = !st.decor; run(); } });
+        const stairsCb = h('input', { type: 'checkbox', checked: st.stairs, disabled: kind !== 'node', onchange: () => { st.stairs = stairsCb.checked; run(); } });
+        const body = h('div', { style: { minWidth: '460px' } },
+          h('p', { class: 'hint' }, 'Wave Function Collapse 로 예시 무늬를 배워 맵을 만듭니다. 둘레는 벽, 지나갈 수 있는 곳은 모두 이어지게 고칩니다. 맵 크기는 그대로이고, 지형과 타일 레이어를 새로 바꿉니다 (오브젝트는 남음 · Ctrl+Z 로 되돌림).'),
+          h('div', { class: 'pal-row', style: { gap: '6px', flexWrap: 'wrap' } }, h('span', {}, '구조'), sel),
+          h('div', { class: 'pal-row', style: { gap: '6px', flexWrap: 'wrap' } }, h('label', { class: 'hstack gap-2' }, decor, '풀 · 물 장식'), h('span', { class: 'hint' }, '양'), dens,
+            h('label', { class: 'hstack gap-2', title: kind === 'node' ? '입구(파랑) = 무작위, 출구(빨강) = 입구에서 가장 먼 곳' : '방 템플릿에는 계단을 놓지 않습니다' }, stairsCb, '계단 놓기')),
+          h('div', { class: 'pal-row', style: { gap: '6px' } }, h('span', {}, '씨앗'), seedI, h('button', { class: 'btn xs', onclick: reroll }, '🎲 다시 만들기')),
+          cv, info,
+          h('div', { class: 'hint' }, 'WFC 알고리즘: github.com/mxgmn/WaveFunctionCollapse (MIT, © 2016 Maxim Gumin)'));
+        run();
+        const ok = await PDM.ui.modal('🧩 WFC 자동 생성', body, [['취소', false], ['적용', () => !!result, 'pri']]);
+        if (!ok || !result) return;
+        terrain = G.toSpd(result); const copy = terrain.slice();
+        if (tilesL) { for (const id in tilesL) tilesL[id] = blankL(); utileL = tilesL[ui.tileLayer]; }
+        ui.sel = -1; ui.port = -1;
+        withPorts('WFC 자동 생성', () => store.edit(key, 'WFC 자동 생성', r => { r.layers.terrain = copy; delete r.layers.utile; delete r.layers.tiles; }));
+        PDM.log(`WFC 자동 생성: ${fl.name || fl.id} — 구조 ${st.structure} · 씨앗 ${st.seed}`, 'ok');
       }
       async function clearAll() {
         const what = await PDM.ui.modal('맵 전체 지우기', h('p', {}, '이 맵에 그린 것을 모두 지웁니다. (실행 취소로 되돌릴 수 있습니다)'), [['취소', false], ['타일만', 'tiles'], ['타일 + 오브젝트 + 스폰 구역', 'all', 'pri']]);

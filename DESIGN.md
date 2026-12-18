@@ -304,6 +304,10 @@ MyProject/
 - **스폰 구역** 도구 "☗"(칠하기 · 사각형 · 방 채우기 / 스폰 · 금지 · 지우개) + 속성의 "몬스터 스폰".
 - **맵 세부 그리기** "🖌" (`ui.paintMode`): 탭을 픽셀 편집기 화면으로 — 맵 전체 그림(`paint.image`, 칸당 16px) 저장 · 내보내기 · 타일에서 다시 만들기. 런타임 `MakerPaint`(CustomTilemap)가 켜져 있으면 지형 텍스처를 투명(`pdmaker:blank`)으로 바꿔 그린 그림만 보이고 판정은 타일 그대로.
 - 광원은 맵 화면에서 같은 감쇠 · 그림자로 미리보기(§5.4).
+- **WFC 자동 생성** (팔레트 "자동 생성 › 🧩 WFC 로 맵 만들기…", 직접 그린 노드 · 방 템플릿): `wfc.js PDM.wfc` (DOM 없음 · Node 테스트 · 나중에 독립 엔진에서 같은 코드). 알고리즘은 [mxgmn/WaveFunctionCollapse](https://github.com/mxgmn/WaveFunctionCollapse)(MIT, © 2016 Maxim Gumin — 전문 `docs/licenses/WaveFunctionCollapse-LICENSE.txt`)의 겹침 모델(`Model.cs` · `OverlappingModel.cs`)을 옮긴 것 + 칸 고정 제약. 예시 맵(동굴 · 방과 통로 · 풀/물 장식)은 원본 그림을 쓰지 않고 새로 그림. 자세한 내용 [docs/WFC-MAP-GENERATION.md](docs/WFC-MAP-GENERATION.md).
+  - 순서: ① 구조 — `mixed`(방 사각형을 먼저 놓아 바닥으로 고정 → 동굴 예시로 사이를 채움, 풀리지 않으면 고정 없이 만든 뒤 방을 파냄) · `caves` · `rooms` · `sample`(지금 맵의 지형을 예시로) — 둘레는 벽 고정, 모순이면 씨앗을 바꿔 다시, 끝내 안 되면 셀룰러 오토마타 동굴(`info.fallback`) ② 연결 — 4방향 덩어리 중 가장 큰 것에 나머지를 최단 굴로 잇고 `minRegion`(6칸) 미만은 벽으로 ③ 장식 — 장식 예시로 한 번 더 WFC, 바닥 칸에만, 무리 단위로 `density` 확률 ④ 계단 — 입구 무작위 · 출구 = 입구에서 가장 먼 바닥.
+  - 결과는 엔진 고유 **지형 종류** 배열(`wall · floor · water · grass · tallgrass · chasm · door · entrance · exit`, 예시에서 온 그 밖의 지형은 `spd:<번호>`). `toSpd`/`fromSpd` 로 지금 지형 번호와 바꿈. 47타일 자동 타일은 `AUTOTILE` 종류를 같은 종류끼리 이어지는 묶음으로 — `neighborMask(cells, W, H, x, y)` = 8방향 같은 종류 비트(N 1 · E 2 · S 4 · W 8 · NE 16 · SE 32 · SW 64 · NW 128, 맵 밖 = 같음 — 자동 타일 `PDM.autotile.maskAt` 과 같은 순서).
+  - 편집기: 미리보기(지형 색 · 입구 파랑 · 출구 빨강) · 구조 · 장식 양 · 계단 · 씨앗(🎲). 「적용」 = 지형 전체 + 타일 레이어 비움, 오브젝트는 남김, `withPorts` 로 계단 번호 맞춤, 실행 취소 한 번. 같은 씨앗 · 설정 = 같은 맵. 게임 런타임은 바꾸지 않음(만든 결과를 직접 그린 맵으로 저장).
 
 ### 4.4 방 템플릿 (`rooms/<id>.json`)
 
