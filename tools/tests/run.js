@@ -1010,6 +1010,78 @@ test('레이어 타일 검사: 그림 없음 · 칸이 그림 밖 · 불투명�
   eq(LT.check({ image: '', gameFx: 'torch' }, null), []);
   eq(LT.check({ image: 'a.png' }, undefined), [], '아직 불러오는 중이면 판단하지 않음');
 });
+// ------------------------------------------------------------ 자동 타일 (47타일 블롭 · 16타일 — PDM.autotile · 런타임 MakerAutoTile)
+test('자동 타일 47: 256가지 이웃이 정확히 47칸으로 · GameMaker 템플릿 순서 (안쪽 모서리 · 열린 변 · 외톨이)', async () => {
+  const { ctx } = await newProject(), A = ctx.PDM.autotile;
+  const seen = new Set(); for (let m = 0; m < 256; m++) seen.add(A.index47(m));
+  eq([...seen].sort((a, b) => a - b), Array.from({ length: 47 }, (_, i) => i));
+  const { N, E, S, W, NE, SE, SW, NW } = A, ALL = N | E | S | W | NE | SE | SW | NW;
+  eq(A.index47(ALL), 0, '가운데 (모두 이어짐)');
+  eq(A.index47(ALL & ~NW), 1, '왼쪽 위 안쪽 모서리'); eq(A.index47(ALL & ~NE), 2); eq(A.index47(ALL & ~SE), 4); eq(A.index47(ALL & ~SW), 8);
+  eq(A.index47(N | E | S | W), 15, '네 안쪽 모서리');
+  eq(A.index47(N | E | S | NE | SE), 16, '왼쪽이 열림'); eq(A.index47(E | S | W | SE | SW), 20, '위가 열림');
+  eq(A.index47(N | S | W | NW | SW), 24, '오른쪽이 열림'); eq(A.index47(N | E | W | NE | NW), 28, '아래가 열림');
+  eq(A.index47(N | S), 32); eq(A.index47(E | W), 33);
+  eq(A.index47(E | S | SE), 34, '위 · 왼쪽 열림 (왼쪽 위 모서리 조각)'); eq(A.index47(E | S), 35);
+  eq(A.index47(S | W | SW), 36); eq(A.index47(N | W | NW), 38); eq(A.index47(N | E | NE), 40); eq(A.index47(N | E), 41);
+  eq([A.index47(S), A.index47(E), A.index47(N), A.index47(W), A.index47(0)], [42, 43, 44, 45, 46]);
+  eq(A.index47(NE | SE | SW | NW), 46, '변이 없으면 대각선은 무시');
+  eq(A.index47(N | NE | NW), 44, '한 변만 이어지면 모서리 무시');
+  eq(A.MASK_OF_47.length, 47); A.MASK_OF_47.forEach((m, i) => eq(A.index47(m), i));
+  eq([A.index16(0), A.index16(N | E | S | W | NE), A.index16(E | S)], [0, 15, 6]);
+});
+test('자동 타일: 이웃 고르기 · 맵 가장자리 · 묶음(autoGroup) · 다른 타일 · 묶음 칸 위치 · 16타일', async () => {
+  const { ctx } = await newProject(), A = ctx.PDM.autotile;
+  const t = { id: 'g', image: 'a.png', autotile: '47', x: 8, y: 0, size: 16 };
+  // 3×3 맵 가운데 칸 하나 (가장자리 = 이어짐이지만 이웃이 비어 있음 → 외톨이)
+  const one = ['', '', '', '', 'g', '', '', '', ''];
+  eq(J(A.frameAt(t, one, 3, 3, 4)), { x: 8 + 46 % 8, y: 5, idx: 46 });
+  // 가득 찬 맵: 가장자리 칸도 가운데 (autoEdge 기본) · autoEdge false 면 왼쪽 위 칸 = 위 · 왼쪽 열림
+  const full = new Array(9).fill('g');
+  eq(A.frameAt(t, full, 3, 3, 0).idx, 0); eq(A.frameAt(Object.assign({}, t, { autoEdge: false }), full, 3, 3, 0).idx, 34);
+  // 다른 타일은 이어지지 않음 · 같은 autoGroup 이면 이어짐
+  const mix = ['g', 'h', 'g', 'g', 'g', 'g', 'g', 'g', 'g'];
+  const defs = { g: t, h: { id: 'h', autotile: '47', autoGroup: '' } };
+  eq(A.frameAt(t, mix, 3, 3, 4, id => defs[id]).idx, 20, '위 칸이 다른 타일 → 위가 열림');
+  const tg = Object.assign({}, t, { autoGroup: '풀' }); defs.g = tg; defs.h.autoGroup = '풀';
+  eq(A.frameAt(tg, mix, 3, 3, 4, id => defs[id]).idx, 0, '같은 묶음이면 이어짐');
+  eq(J(A.cellOf(t, 12)), { x: 12, y: 1 }, '묶음 왼쪽 위 (8, 0) + 12번 = (8 + 4, 0 + 1)');
+  const t16 = { id: 'r', autotile: '16', x: 0, y: 2 };
+  eq(J(A.frameAt(t16, ['r', 'r', '', ''], 2, 2, 0)), { x: 3, y: 4, idx: A.N | A.E | A.W }, '16타일: 오른쪽 이웃 + 맵 가장자리(위 · 왼쪽) = 11 → 4×4 묶음의 (3, 2)');
+  eq(A.frameAt(Object.assign({}, t16, { autoEdge: false }), ['r', 'r', '', ''], 2, 2, 0).idx, A.E);
+  eq(J(A.previewCell(t)), { x: 14, y: 5 }); eq(J(A.previewCell(t16)), { x: 0, y: 2 });
+  eq([A.kindOf({ autotile: 47 }), A.kindOf({ autotile: '16' }), A.kindOf({ autotile: '' }), A.kindOf({})], ['47', '16', '', '']);
+});
+test('자동 타일 검사 · 템플릿: 묶음이 그림 밖이면 알림 · 타일셋 영역 가져오기는 자동 타일을 다시 쓰지 않음 · 템플릿 그림 크기와 모양', async () => {
+  const { ctx } = await newProject(), P = ctx.PDM, LT = P.layerTiles, A = P.autotile;
+  eq(LT.check({ image: 'a.png', autotile: '47', x: 0, y: 0, size: 16 }, { width: 128, height: 96 }), []);
+  assert.ok(/밖/.test(LT.check({ image: 'a.png', autotile: '47', x: 1, y: 0, size: 16 }, { width: 128, height: 96 })[0]), '8×6칸이 넘침');
+  assert.ok(/밖/.test(LT.check({ image: 'a.png', autotile: '47', x: 0, y: 0, size: 16 }, { width: 64, height: 64 })[0]));
+  eq(LT.check({ image: 'a.png', autotile: '16', x: 0, y: 0, size: 16 }, { width: 64, height: 64 }), []);
+  const w = { userTiles: [{ id: 'at', image: 'a.png', autotile: '47', x: 0, y: 0, size: 16 }] };
+  eq(LT.findRegion(w, 'a.png', 16, 0, 0), null, '같은 칸이어도 자동 타일은 한 칸 타일로 다시 쓰지 않음');
+  const p = A.templatePixels('47', 16), q = A.templatePixels('16', 8);
+  eq([p.width, p.height, p.data.length, q.width, q.height], [128, 96, 128 * 96 * 4, 32, 32]);
+  const px = (img, x, y) => Array.from(img.data.slice((y * img.width + x) * 4, (y * img.width + x) * 4 + 4));
+  eq(px(p, 8, 8), [0x8c, 0x8c, 0x8c, 255], '0번 가운데 = 안쪽 색'); eq(px(p, 0, 0), [0x8c, 0x8c, 0x8c, 255], '0번 모서리도 안쪽 색 (모두 이어짐)');
+  eq(px(p, 16, 0), [0xc8, 0xc8, 0xc8, 255], '1번 왼쪽 위 = 안쪽 모서리 조각');
+  eq(px(p, 6 * 16 + 8, 5 * 16 + 0), [0xc8, 0xc8, 0xc8, 255], '46번 위 변 = 테두리');
+  eq(px(p, 7 * 16 + 8, 5 * 16 + 8)[3], 0, '47칸 뒤 마지막 칸은 비움');
+});
+test('자동 타일 규칙: 편집기 PDM.autotile.index47 = 런타임 MakerAutoTile.index47 (javac 실행 — 256가지 이웃) · 런타임 연결', async () => {
+  const src = read(path.join(PDMK, 'MakerAutoTile.java')), ut = read(path.join(PDMK, 'MakerUserTiles.java'));
+  assert.ok(/MakerAutoTile\.kind\(d\) != null/.test(ut) && /MakerAutoTile\.cell\(d, e\.getValue\(\), all\.get\(layer\), cell, l\.width\(\), l\.height\(\)\)/.test(ut), 'MakerUserTiles.finish 가 같은 레이어의 이웃으로 칸을 고름');
+  assert.ok(/AT\.frameAt\(t, arr, W, H, i, utDef\)/.test(read(path.join(ROOT, 'editor/renderer/js/editors/map.js'))), '편집기 맵 그리기');
+  const { execFileSync } = require('child_process');
+  let javac = true; try { execFileSync('javac', ['-version'], { stdio: 'ignore' }); } catch (_) { javac = false; }
+  if (!javac) return 'javac 가 없어 자바 쪽 비교는 건너뜀';
+  const body = src.match(/public static final int N = [^\n]+\n/)[0] + src.match(/\tpublic static int index47\(int m\) \{[\s\S]*?\n\t\}\n/)[0] + src.match(/\tpublic static int index16\(int m\) \{[^\n]+\n/)[0];
+  const dir = tmp(); fs.writeFileSync(path.join(dir, 'AutoTileCheck.java'), `public class AutoTileCheck {\n${body}\npublic static void main(String[] a) { StringBuilder b = new StringBuilder(); for (int m = 0; m < 256; m++) b.append(index47(m)).append(',').append(index16(m)).append(' '); System.out.print(b.toString().trim()); }\n}\n`);
+  execFileSync('javac', ['-nowarn', '-encoding', 'UTF-8', '-d', dir, path.join(dir, 'AutoTileCheck.java')], { stdio: 'pipe' });
+  const java = execFileSync('java', ['-cp', dir, 'AutoTileCheck']).toString().trim();
+  const { ctx } = await newProject(), A = ctx.PDM.autotile;
+  eq(java, Array.from({ length: 256 }, (_, m) => `${A.index47(m)},${A.index16(m)}`).join(' '));
+});
 test('사용자 타일 불투명도: 런타임 MakerUserTiles.render 가 alpha(숫자)를 읽고 묶음을 나눔 · 편집기 그리기도 같은 값', () => {
   const src = read(path.join(PDMK, 'MakerUserTiles.java'));
   assert.ok(/av != null && av\.isNumber\(\)\) a = av\.asFloat\(\)/.test(src), '런타임 alpha 읽기');
