@@ -2,6 +2,7 @@
 
 - 기준 커밋: `IceNight154/pd-maker` main `285e5e8`, `IceNight154/labyrinth-maker` main `2439b87` (2026-12-18 확인)
 - 이번 단계에서 한 일: 두 저장소 코드 읽기, 회귀 시험 1회 실행(`node tools/tests/run.js`), PR 상태 조회, 외부 라이선스 원문 확인
+- **개정 (2026-12-18, 사용자 결정 "Labyrinth Maker 완전 독립 게임 엔진")**: Labyrinth Maker 는 PDMaker 의 프로젝트 형식 · 런타임 · 설정 폴더를 공유하지 않는 독립 제품입니다. Labyrinth 의 엔진 · 형식 · 런타임 · Importer 설계는 `docs/architecture/LABYRINTH-ENGINE.md`(labyrinth-maker 저장소)가 우선하며, 이 문서에서 바뀐 절에는 **[개정]** 을 붙였습니다.
 - 이번 단계에서 하지 않은 일: 코드 변경, 파일 이동 · 삭제, Windows 실행, exe 빌드, 게임 실행. **아래에 "확인함"이라고 쓰지 않은 동작은 코드를 읽고 추론한 것입니다.**
 
 ---
@@ -166,8 +167,8 @@ labyrinth-maker/
 │  │  ├─ settings.js                 사용자 설정 (userData/settings.json)
 │  │  ├─ project/                    프로젝트 열기 · 만들기 · 복제 · 이동 · 검증 · 백업 · 마이그레이션
 │  │  ├─ resources/                  리소스 색인 · 참조 검사 · 정리 후보
-│  │  ├─ player/                     독립 플레이어 실행 · 내보내기 (5단계 이후)
-│  │  ├─ backends/spd/               SPD 모드 실행 · 내보내기 · 설치기 · 저장소 분석 (선택 기능, §8)
+│  │  ├─ play/  export/              자체 런타임 실행 · 배포물 조립 (미리 빌드한 런타임 + 프로젝트 팩)
+│  │  ├─ importers/                  (선택) 외부 게임 리소스를 Labyrinth 형식으로 복사 변환 — pixel-dungeon/ 등
 │  │  ├─ platform/                   OS 차이: java.js(JDK 찾기 · 내려받기) · installer-win.js(WiX) · android.js
 │  │  ├─ update/updater.js
 │  │  └─ util/zip.js
@@ -184,17 +185,15 @@ labyrinth-maker/
 │  │  │  ├─ sprite-editor/  animation/  world/  event/  dialogue/  story/  …
 │  │  │  ├─ resource-browser/
 │  │  │  └─ project-manager/
-│  │  ├─ backends/spd/               spd-*.js 데이터 표 · gamescan · javasrc · codegen · repo 화면 (SPD 모드에서만 로드)
+│  │  ├─ importers/                  Importer 화면 (선택 — 없어도 모든 기능 동작)
 │  │  └─ css/
 │  ├─ builtin-plugins/
 │  ├─ defaults/                      앱 리소스: 기본 테마 · 아이콘 · 새 프로젝트 템플릿 · 기본 그림 묶음
 │  └─ package.json                   (build.files 는 app/** 전체 + 제외 목록 — 손으로 파일 나열하지 않음)
-├─ engine/                           Java/Gradle 멀티 모듈 — 에디터와 독립
-│  ├─ core/                          규칙: Cond · Story · Heart · World · Event · AI · AtkMotion (SPD · 그래픽 의존 0)
-│  ├─ render/                        타일맵 · 스프라이트 · 애니메이션 · 광원 · 대사창 (libGDX 또는 noosa — §9 결정)
-│  ├─ game/                          턴 · 액터 · 아이템 · 전투 · 씬 · 저장
-│  ├─ player-desktop/                프로젝트 폴더를 읽어 실행하는 플레이어 (jar · jpackage)
-│  └─ spd-bridge/                    지금 runtime/ — SPD 안에 설치되는 어댑터 (core 를 SPD 위에서 돌림)
+├─ engine/                           Labyrinth 자체 런타임 — 에디터와 독립, Pixel Dungeon 소스 의존 0 [개정]
+│  ├─ core/ rules/ tilemap/ render/ input/ physics/ audio/ assets/ save/ platform/   (LABYRINTH-ENGINE.md §1 · §4)
+│  └─ (언어 · 바탕 라이브러리는 LABYRINTH-ENGINE.md §2 검토 후 결정: libGDX 또는 자체 JS/WebGL)
+├─ schemas/                          프로젝트 형식 정의 — 에디터 검증과 런타임 로더가 같이 씀
 ├─ templates/                        새 프로젝트 템플릿 (빈 · 샘플)
 ├─ tools/
 │  ├─ build/                         배포 · 빌드 스크립트 (OS 별 .bat/.sh 는 얇은 래퍼, 본체는 node 스크립트 1개)
@@ -206,7 +205,7 @@ labyrinth-maker/
 ```
 
 - `game/` · `sample-project/` · 배포 zip 은 **저장소 안에 두지 않습니다**. 작업 공간(§7)으로 갑니다.
-- `references/` 는 `docs/references/` 또는 SPD 백엔드 시험 고정 자료(`tests/fixtures/spd/`)로 옮깁니다.
+- `references/`(SPD 참고 Java)는 Labyrinth 에 필요 없습니다. 지우지 않고 `docs/history/` 로 옮기는 것을 제안합니다(승인 후). [개정]
 
 ### 5.2 PDMaker (SPD 모딩 전문 도구)
 
@@ -243,21 +242,21 @@ PDMaker 는 `engine/` 를 갖지 않습니다. 독립 엔진 작업은 Labyrinth
 | | PDMaker | Labyrinth Maker |
 |---|---|---|
 | 정체 | SPD · 파생작 모딩 도구 | 독립 던전 게임 제작 도구 + 엔진 |
-| 게임 실행 | 사용자 SPD 저장소에 런타임 설치 → gradle | 미리 빌드한 플레이어가 프로젝트 폴더를 읽음 (그 전까지는 선택 기능인 SPD 백엔드) |
+| 게임 실행 | 사용자 SPD 저장소에 런타임 설치 → gradle | 자체 런타임이 프로젝트 폴더/팩을 읽음. 지금 남아 있는 SPD 기반 실행은 새 런타임이 대신할 수 있을 때까지만 유지 (제거는 확인 후) [개정] |
 | 핵심 기능 | 저장소 분석 · 탐색 · 파생작 적응 · 기능 가져오기 · 동기화 · SPD 판 호환 | 프로젝트 · 맵 · 47타일 · WFC · 노드 합성기 · 스프라이트/애니메이션 · 씬 · 플레이어 · 내보내기 |
-| SPD 의존 | 필수 | 선택(백엔드 폴더 하나), 엔진 core 에는 0 |
+| SPD 의존 | 필수 | 없음 (선택적 Importer 만 SPD 리소스를 읽음) [개정] |
 | 앱 id · 데이터 폴더 | `com.witchlingpixel.pdmaker` · `%APPDATA%\PDMaker` | **새 값** `…labyrinthmaker` · `%APPDATA%\LabyrinthMaker` (P1-5) |
-| 프로젝트 표지 | `project.json` (`format: "pdmaker"`) | `project.json` (`format: "labyrinth"`) — PDMaker 프로젝트는 가져오기(복사 변환)로 엶 |
+| 프로젝트 표지 | `project.json` (`format: "pdmaker"`) | `labyrinth.json` (`format: "labyrinth-project"`) — 자체 형식. **PDMaker 프로젝트를 읽지 않음** [개정] |
+| 런타임 | SPD 안에 설치되는 런타임 | 자체 런타임만 (Pixel Dungeon 소스 · Java 클래스 필수 아님) [개정] |
+| 외부 게임 연계 | 핵심 기능 | 선택적 Importer 로만 (복사 변환) [개정] |
 
-### 6.2 공통 코드 — 원본은 한 곳
+### 6.2 공통 코드 [개정]
 
-실제로 두 앱이 함께 쓸 코드: 경로 · 파일 게이트웨이(`paths.js` · `fs-gateway.js`), `zip.js`, 픽셀 · 팔레트 연산(`pixel.js`), 노드 합성 엔진(`composecore.js`, 화면 제외), 47타일 계산(`autotile.js`), WFC(`wfc.js`), UI 기본 부품 일부(`ui.js` 의 일반 부품).
+두 제품은 프로젝트 메타데이터 · 저장 형식 · 게임 런타임 · 엔진 내부 · 사용자 설정 폴더 · 실행/빌드 환경을 **공유하지 않습니다**. 어느 쪽 내부에도 의존하지 않는 범용 기능(경로 안전 · zip · 픽셀 연산 · 47타일 계산 · WFC · 합성 엔진)만 나중에 독립 라이브러리 후보가 되며, 도입 방식(저장소 · 판 관리 · 빌드 · 라이선스)은 따로 검토합니다. 그 전까지는 공유하지 않고 각 저장소의 사본을 따로 관리합니다. 자세한 범위는 `LABYRINTH-ENGINE.md` §8.
 
-방식 제안: **원본 = Labyrinth Maker `app/shared/`**. PDMaker 는 `app/vendor/labyrinth-shared/` 에 사본을 두고, `tools/sync-shared.js` 가 원본 커밋 해시와 파일 해시를 `vendor/labyrinth-shared/VERSION.json` 에 적습니다. PDMaker 시험이 해시를 검사해 손으로 고친 사본을 잡아냅니다(사본에서는 고치지 않고 원본에서 고친 뒤 다시 가져옴).
+(철회: 처음 안의 "원본 = Labyrinth `app/shared/`, PDMaker 는 해시 검사 사본" 방식)
 
-- 이유: 저장소 · 패키지를 늘리지 않고(요청서 6.1), 비공개 저장소를 npm 의존성으로 거는 인증 문제가 없고, 갈라짐은 시험으로 막습니다.
-- 대안: 원본을 PDMaker 에 두기(지금 합성기 · 47타일 · WFC PR 이 pd-maker 에 있으므로 자연스러움). 다만 앞으로 기능이 자라는 쪽이 Labyrinth 이므로 원본도 Labyrinth 쪽을 권합니다. → **결정 필요 #1**
-- 그 전 단계로, pd-maker PR #11~13 을 어디에 병합할지 정해야 합니다: (a) pd-maker 에 병합하고 Labyrinth 로 가져옴, (b) Labyrinth 로 옮겨 다시 PR 하고 pd-maker 는 공통 사본으로 받음.
+- pd-maker PR #11~13(합성기 · 47타일 · WFC)을 어디에 병합할지는 여전히 결정이 필요합니다. Labyrinth 에서는 이 기능들을 새 형식(§3 of LABYRINTH-ENGINE)에 맞춰 연결합니다.
 
 ---
 
@@ -323,13 +322,16 @@ P.describe()       // 진단 화면 · 로그용: 모든 루트와 쓰기 가능
 
 ## 8. 엔진 · 런타임 독립성
 
-- **Labyrinth Maker**: `engine/` Gradle 멀티 모듈. 플레이어는 배포할 때 미리 빌드해 `appResources/player/` 에 넣고, 테스트 플레이 = `java -jar player.jar --project <projectRoot>`(JDK 는 `toolsRoot` 의 것 또는 jpackage 로 묶은 런타임). 사용자 PC 에서 gradle · SPD 저장소가 필요 없게 하는 것이 목표입니다. 단계는 `docs/SPD-DECOUPLING-PLAN.md` §5 를 그대로 따르고, 이 문서는 그 위에 경로 · 모듈 경계를 정합니다.
+- **[개정]** Labyrinth Maker 의 런타임 · 배포 구조는 `LABYRINTH-ENGINE.md` §4 · §5 · §7 이 대신합니다. 아래 Labyrinth 문단은 처음 안으로, 참고만 합니다.
+- **Labyrinth Maker (처음 안)**: `engine/` Gradle 멀티 모듈. 플레이어는 배포할 때 미리 빌드해 `appResources/player/` 에 넣고, 테스트 플레이 = `java -jar player.jar --project <projectRoot>`(JDK 는 `toolsRoot` 의 것 또는 jpackage 로 묶은 런타임). 사용자 PC 에서 gradle · SPD 저장소가 필요 없게 하는 것이 목표입니다. 단계는 `docs/SPD-DECOUPLING-PLAN.md` §5 를 그대로 따르고, 이 문서는 그 위에 경로 · 모듈 경계를 정합니다.
 - 플레이어가 맡을 필수 기능(요청서 7장): 메타데이터 읽기 · 리소스 분석 · 맵 로딩 · 타일맵/스프라이트 렌더 · 애니메이션 · 오브젝트 · 입력 · 저장/복원 · 로그. 로그는 `projectRoot/.labyrinth/logs/` 가 아니라 `userDataRoot/logs/player/` 로(프로젝트를 더럽히지 않게).
 - **PDMaker**: 지금 방식(사용자 SPD 저장소에 설치)을 유지하되, 원본 저장소를 직접 고치지 않도록 **빌드 작업 사본**(`buildRoot`)을 만듭니다. 원본 저장소는 정말로 읽기 전용이 되고, 프로젝트마다 사본이 따로라 서로 덮어쓰지 않습니다(P1-7). 사본은 git worktree(저장소가 git 일 때) 또는 하드링크 복사로 만들어 용량을 줄입니다. 기존처럼 원본에 설치하는 방식은 설정에서 고를 수 있게 남깁니다(호환).
 
 ---
 
 ## 9. 엔진 라이선스 비교 (법률 조언이 아니라 확인이 필요한 사항 정리)
+
+**[개정]** Labyrinth 엔진 검토는 `LABYRINTH-ENGINE.md` §2(후보 A noosa · B libGDX · C 자체 JS/WebGL)로 옮겼습니다. 아래는 처음 비교로, PDMaker 라이선스 판단에만 그대로 씁니다.
 
 원문 확인(2026-12-18): SPD 저장소 `LICENSE.txt` = **GPL-3.0** · libGDX `LICENSE` = **Apache-2.0** · WaveFunctionCollapse = **MIT**(© 2016 Maxim Gumin, PR #13 이 고지 포함).
 
@@ -348,7 +350,7 @@ P.describe()       // 진단 화면 · 로그용: 모든 루트와 쓰기 가능
 
 ## 10. 프로젝트 · 리소스 관리
 
-### 10.1 프로젝트 폴더 (Labyrinth 형식 v2 초안)
+### 10.1 프로젝트 폴더 (처음 초안 — **[개정]** Labyrinth 형식은 `LABYRINTH-ENGINE.md` §3 이 대신함)
 
 ```
 MyGame/
@@ -378,11 +380,11 @@ MyGame/
 
 | 차수 | 범위 | 파일 이동 | 완료 기준 |
 |---|---|---|---|
-| **3a (안전 수정, 바로 가능)** | P0-1 내보내기 대상 검증 · P0-2 포터블 저장소 옮기기 차단 · P1-1 빌드 목록을 `app/**` 기반으로 · P1-5 Labyrinth 앱 id/데이터 폴더 분리(기존 `%APPDATA%\PDMaker` 에서 1회 복사) · P1-6 비공개 저장소 업데이트 처리 · D-1 오래된 tools 스크립트 정리(삭제 대신 `docs/history` 로 이동 제안) | 없음 | 두 저장소 시험 기준선 유지 + 새 시험(내보내기 경로 · 이름 `..` · 한글/공백 폴더) |
+| **3a (안전 수정, 바로 가능)** | P0-1 내보내기 대상 검증 · P0-2 포터블 저장소 옮기기 차단 · P1-1 빌드 목록을 `app/**` 기반으로 · P1-5 Labyrinth 데이터 폴더 분리(`%APPDATA%\LabyrinthMaker`, PDMaker 폴더는 읽지 않음 [개정]) · P1-6 비공개 저장소 업데이트 처리 · D-1 오래된 tools 스크립트 정리(삭제 대신 `docs/history` 로 이동 제안) | 없음 | 두 저장소 시험 기준선 유지 + 새 시험(내보내기 경로 · 이름 `..` · 한글/공백 폴더) |
 | 3b | `paths.js` · `fs-gateway.js` 도입, `main.js` · 설치기 · 분석기의 경로 조합을 모두 교체, 렌더러 파일 IPC 를 루트 기준으로, sandbox 켜기 | 없음 | 경로 lint 시험 0건 · 기존 시험 유지 |
 | 3c | 프로젝트 `format` · `formatVersion` · `id`, PC 별 값 분리, 최근 목록 이동, 리소스 색인 | 없음 | v1 프로젝트를 열고 저장해도 공유 파일 변화 없음(시험) |
-| 4 | **열린 PR 정리 후** `editor/` → `app/` 재배치, `main.js` 분할, 렌더러 기능 폴더 · SPD 백엔드 폴더, 공통 사본 동기화 도구 | 있음 (git mv, 이력 보존) | 기능 회귀 시험 전부 · 화면 시험 |
-| 5 | Labyrinth `engine/core` 분리 · 플레이어 최소판 (`SPD-DECOUPLING-PLAN` 3~4단계), PDMaker 빌드 작업 사본 | 있음 | core 가 SPD 없이 컴파일 · JUnit 통과 · SPD parity 유지 |
+| 4 | **열린 PR 정리 후** `editor/` → `app/` 재배치, `main.js` 분할, 렌더러 기능 폴더 (Labyrinth: SPD 전용 화면은 Importer 쪽으로만) [개정] | 있음 (git mv, 이력 보존) | 기능 회귀 시험 전부 · 화면 시험 |
+| 5 | **[개정]** Labyrinth: `LABYRINTH-ENGINE.md` §10 의 L1~L6. PDMaker: 빌드 작업 사본 | 있음 | Labyrinth 런타임이 SPD 없이 실행 · PDMaker 기존 시험 유지 |
 | 6 | 배포 스크립트 node 1개로(OS 래퍼), 설치판(NSIS) 추가 검토, v1→v2 변환기(읽기 전용으로 열고 새 폴더에 변환 · 보고서) | | Windows 실행 확인은 사용자 PC 에서만 가능 — 확인 전에는 "미확인"으로 보고 |
 | 7 | 전체 회귀 · 문서(아키텍처 · 경로 규칙 · 형식 · 리소스 · 의존 · 런타임 · 빌드 · 마이그레이션 · 라이선스 · 개발 환경) | | |
 
@@ -399,5 +401,5 @@ MyGame/
 
 1. **설계 승인**: 이 문서의 목표 구조 · 경로 체계로 3a 부터 시작해도 되는지.
 2. **공통 코드 원본 위치**(§6.2)와 **pd-maker PR #11~13 의 병합 위치**.
-3. **엔진 표현 계층: noosa 유지(A) vs libGDX 직접(B)** — 만든 게임을 어떤 조건으로 배포하고 싶은지(§9).
+3. **[개정] Labyrinth 엔진: libGDX(B) vs 자체 JS/WebGL(C)** — `LABYRINTH-ENGINE.md` §2. noosa(A)는 Pixel Dungeon 소스 의존이라 제외 권장.
 4. **PDMaker 저장소 라이선스 명시(GPL-3.0)** 여부, Labyrinth Maker 라이선스.
