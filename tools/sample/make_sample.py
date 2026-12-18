@@ -1,4 +1,4 @@
-# 샘플 프로젝트 생성기 (위츨링 픽셀 타워). 다시 만들 때: python tools/make_sample.py
+# 샘플 프로젝트 생성기 (위츨링 픽셀 타워). 다시 만들 때: python tools/sample/make_sample.py
 import json, os
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'sample-project')
 def w(rel, obj):

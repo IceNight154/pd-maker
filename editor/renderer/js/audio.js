@@ -206,7 +206,7 @@ PDM.audio = (function () {
 
   // ---------------- 효과음 합성기 (층 · 필터 · FM · 잔향) ----------------
   //  한 소리 = 층(layer) 최대 4개. 층마다 파형·음높이 미끄러짐·FM·떨림·엔벨로프·필터, 전체에 드라이브·메아리·잔향.
-  //  에디터(미리 듣기·저장)와 tools/make_sounds.js(샘플)가 같은 계산을 씁니다. 결과는 44.1kHz 모노.
+  //  에디터(미리 듣기·저장)와 tools/sample/make_sounds.js(샘플)가 같은 계산을 씁니다. 결과는 44.1kHz 모노.
   const RATE = 44100;
   const LAYER_DEFAULT = { on: true, wave: 'sine', freq: 440, freqEnd: 0, glide: 0.1, detune: 0, unison: 1, spread: 8,
     fmRatio: 0, fmIndex: 0, fmDecay: 0.3, vibRate: 0, vibDepth: 0, gain: 1, delay: 0,

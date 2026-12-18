@@ -968,7 +968,16 @@
       showBottom('log');
       PDM.log(`게임 파일 내보내기 시작: ${name} (${(KINDS.find(x => x[0] === kind) || [, kind])[1]}) → ${outDir}`, 'ok');
       if (PDM.sounds && PDM.sounds.fixProjectWavs) await PDM.sounds.fixProjectWavs();
-      const r = await pdm.exportGame({ repo: await resolveRepo(), project: store.root, outDir, kind, name, signing });
+      const opts = { repo: await resolveRepo(), project: store.root, outDir, kind, name, signing };
+      let r;
+      try { r = await pdm.exportGame(opts); }
+      catch (e) {
+        // 대상 폴더에 이 앱이 만들지 않은 파일이 있음 → 확인을 받고, 원래 폴더는 지우지 않고 '.old-<시각>' 으로 비켜 둔 뒤 다시
+        const m = /EXPORT_TARGET_NOT_EMPTY\|(.+)$/.exec(String(e.message));
+        if (!m) throw e;
+        if (!(await PDM.ui.confirm(`내보낼 폴더에 다른 파일이 들어 있습니다:\n${m[1]}\n\n이 폴더는 지우지 않고 "${pdm.basename(m[1])}.old-<시각>" 으로 이름을 바꿔 옆에 두고, 새 폴더에 내보낼까요?`))) { PDM.log('게임 파일 내보내기를 취소했습니다', 'dim'); return; }
+        r = await pdm.exportGame(Object.assign({}, opts, { overwrite: true }));
+      }
       setRunning(true);
       PDM.log(`빌드 중… (${r.task}) 끝나면 ${r.dest} 에 만들어집니다`, 'dim');
     } catch (e) { PDM.log('게임 파일 내보내기 실패: ' + e.message, 'err'); toast('실패: ' + e.message, 'bad'); }

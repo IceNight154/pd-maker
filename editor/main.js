@@ -7,6 +7,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell, Menu, nativeTheme, systemPre
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const ps = require('./path-safety');   // 지우기 · 덮어쓰기 전 경로 검사 (3a)
 
 const IS_WIN = process.platform === 'win32';
 let win = null;
@@ -120,25 +121,30 @@ ipcMain.handle('dlg:confirm', wrap(async (message, buttons) => {
 // ---------------- PDMaker 폴더 안의 게임 저장소 (다른 PC 에서도 그대로 쓰도록) ----------------
 //  기준: pd-maker/game/shattered-pixel-dungeon-master  (없으면 예전 기준 game/shattered-pixel-dungeon)
 //  exe 로 만든 경우: exe 옆 game/ 또는 resources/game/
+//  appDir() = 개발: pd-maker 폴더 · exe: 실행 파일 폴더 · 포터블 exe: 원래 exe 위치 (풀린 임시 폴더가 아님 — path-safety.appOwnDir)
+const appDir = () => ps.appOwnDir({ packaged: app.isPackaged, execPath: process.execPath, env: process.env, editorDir: __dirname });
 const REPO_NAME = 'shattered-pixel-dungeon-master';
 const REPO_NAMES = [REPO_NAME, 'shattered-pixel-dungeon'];
 function bundledRepoDirs() {
   const c = [];
   for (const n of REPO_NAMES) {
-    if (app.isPackaged) c.push(path.join(path.dirname(process.execPath), 'game', n), path.join(process.resourcesPath, 'game', n));
-    c.push(path.join(__dirname, '..', 'game', n));
+    c.push(path.join(appDir(), 'game', n));
+    if (app.isPackaged) c.push(path.join(process.resourcesPath, 'game', n));
   }
   return c;
 }
 /** 바깥 저장소를 옮겨 넣을 기본 자리 */
-const defaultRepoDir = () => path.join(__dirname, '..', 'game', REPO_NAME);
+const defaultRepoDir = () => path.join(appDir(), 'game', REPO_NAME);
 const isRepoDir = d => !!d && fs.existsSync(path.join(d, 'gradlew.bat')) || (!!d && fs.existsSync(path.join(d, 'gradlew')));
 function bundledRepo() { return bundledRepoDirs().find(isRepoDir) || null; }
 /** 바깥에 있는 게임 저장소를 PDMaker 폴더 안(game/)으로 옮김. 같은 드라이브면 통째로 옮기고, 안 되면 복사(빌드 결과·.gradle 제외) */
 ipcMain.handle('repo:bundle', wrap(({ from }) => {
   if (!isRepoDir(from)) throw new Error('게임 저장소가 아닙니다 (gradlew 없음): ' + from);
-  const dest = path.join(__dirname, '..', 'game', REPO_NAME);
-  if (path.resolve(from) === path.resolve(dest)) return { dest, moved: false };
+  const dest = defaultRepoDir();
+  if (ps.same(from, dest)) return { dest, moved: false };
+  // 임시 폴더(포터블 exe 가 풀린 곳 등)로는 옮기지 않음 — 앱을 끄면 지워질 수 있음
+  if (ps.inTemp(dest)) throw new Error('PDMaker 가 임시 폴더에서 실행 중이라 게임 저장소를 옮길 수 없습니다 (옮기면 지워질 수 있음): ' + dest);
+  if (ps.isInside(dest, from) || ps.isInside(from, dest)) throw new Error('게임 저장소와 옮길 곳이 서로 겹칩니다: ' + from + ' → ' + dest);
   if (fs.existsSync(dest)) throw new Error('이미 있습니다: ' + dest);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   try { fs.renameSync(from, dest); log(`> 게임 저장소를 옮겼습니다: ${from} → ${dest}`); return { dest, moved: true }; }
@@ -268,7 +274,7 @@ function repairRepo(repo) {
   const mods = ['SPD-classes', 'core', 'desktop', 'services'];
   const missing = mods.filter(m => fs.existsSync(path.join(repo, m)) && !fs.existsSync(path.join(repo, m, 'build.gradle')));
   if (!missing.length) return;
-  const donors = [path.join(path.dirname(repo), REPO_NAME), path.join(__dirname, '..', 'game', REPO_NAME), path.join(path.dirname(repo), 'shattered-pixel-dungeon'), path.join(__dirname, '..', 'game', 'shattered-pixel-dungeon')];
+  const donors = [path.join(path.dirname(repo), REPO_NAME), path.join(appDir(), 'game', REPO_NAME), path.join(path.dirname(repo), 'shattered-pixel-dungeon'), path.join(appDir(), 'game', 'shattered-pixel-dungeon')];
   const left = [];
   for (const m of missing) {
     const d = donors.map(x => path.join(x, m, 'build.gradle')).find(f => fs.existsSync(f));
@@ -397,7 +403,7 @@ async function runGradle(repo, args, onDone, extraEnv) {
   gameProc.stdout.on('data', pipe); gameProc.stderr.on('data', pipe);
   gameProc.on('close', code => { gameProc = null; try { onDone(code); } catch (e) { log('! ' + e.message); if (win) win.webContents.send('export:done', { ok: false, error: e.message }); } });
 }
-const safeName = s => String(s || 'game').replace(/[\\/:*?"<>|]/g, '_').trim() || 'game';
+const safeName = s => ps.safeName(s);   // '..' · 예약 이름도 막음 (path-safety)
 function copyProjectInto(project, dest) {
   const to = path.join(dest, 'project');
   fs.rmSync(to, { recursive: true, force: true });
@@ -408,25 +414,34 @@ function copyProjectInto(project, dest) {
 //   image     : desktop:jpackageImage → Java 가 들어 있는 실행 파일 폴더 (.exe)
 //   installer : 위 폴더의 app/project 에 프로젝트를 넣고 JDK 의 jpackage 로 Windows 설치 파일(.exe 하나) — WiX 3 이 없으면 내려받음
 //   apk       : android:assembleRelease (프로젝트를 assets/pdmaker-project 에 넣고, init 스크립트로 서명 · pdmaker 코드 보존)
-ipcMain.handle('game:export', wrap(async ({ repo, project, outDir, kind, name, signing }) => {
+ipcMain.handle('game:export', wrap(async ({ repo, project, outDir, kind, name, signing, overwrite }) => {
   if (!fs.existsSync(path.join(project, 'project.json'))) throw new Error('프로젝트 폴더가 아닙니다');
   if (!isRepoDir(repo) && bundledRepo()) repo = bundledRepo();
   if (kind === 'installer' && !IS_WIN) throw new Error('Windows 설치 파일(.exe)은 Windows 에서만 만들 수 있습니다');
+  // 대상 폴더 검사 (빌드 전에): 프로젝트 · 게임 저장소 · 앱 폴더 · 홈 · 드라이브 루트를 지우지 않게 (path-safety)
+  const protect = [repo, appDir(), app.getPath('home'), app.getPath('userData')];
+  const target = ps.checkExportTarget({ outDir, name, project, protect });
+  // 이 앱이 만들지 않은 파일이 있는 폴더 → 화면에서 확인을 받은 뒤(overwrite)에만, 그것도 지우지 않고 옆으로 비켜 둠
+  if (target.state === 'foreign' && !overwrite) throw new Error('EXPORT_TARGET_NOT_EMPTY|' + target.dest);
   let apk = null;
   if (kind === 'apk') apk = await prepareApk(repo, project, signing || {});   // SDK · 서명 키를 먼저 확인 (빌드 전에 실패를 알림)
   prepareRuntime(repo, project);
-  const nm = safeName(name);
-  const dest = path.join(outDir, nm);
+  const nm = target.name;
+  const dest = target.dest;
   const task = kind === 'apk' ? 'android:assembleRelease' : kind === 'image' || kind === 'installer' ? 'desktop:jpackageImage' : 'desktop:release';
   const fail = msg => { log('! ' + msg); notifyFail('게임 파일 내보내기 실패'); if (win) win.webContents.send('export:done', { ok: false, error: msg }); };
-  const done = () => { log(`> 게임 파일 내보내기 끝: ${dest}`); if (win) win.webContents.send('export:done', { ok: true, dest }); };
+  const done = () => { try { ps.markExport(dest, { kind, name: nm }); } catch (_) { /* 표시만 못 남김 */ } log(`> 게임 파일 내보내기 끝: ${dest}`); if (win) win.webContents.send('export:done', { ok: true, dest }); };
   const args = [task, '--console=plain'];
   if (apk) args.push('-I', apk.init);
   const run = runGradle(repo, args, code => {
     if (apk) apk.cleanup();
     if (code !== 0) return fail(`빌드 실패 (코드 ${code}) — 출력 창을 확인하세요`);
-    fs.rmSync(dest, { recursive: true, force: true });
-    fs.mkdirSync(dest, { recursive: true });
+    // 빌드하는 동안 폴더가 바뀌었을 수 있으니 다시 검사한 뒤 준비 (전에 이 앱이 내보낸 폴더만 비우고, 그 밖의 것은 '.old-<시각>' 으로 비켜 둠)
+    let again;
+    try { again = ps.checkExportTarget({ outDir, name, project, protect }); } catch (e) { return fail(e.message); }
+    if (again.state === 'foreign' && !overwrite) return fail('내보낼 폴더에 다른 파일이 생겼습니다 — 다시 내보내기를 눌러 주세요: ' + dest);
+    const prep = ps.prepareExportTarget(dest, again.state);
+    if (prep.moved) log(`> 원래 있던 폴더는 지우지 않고 옮겨 두었습니다: ${prep.moved}`);
     if (kind === 'apk') {
       const f = newestFile(path.join(repo, 'android', 'build', 'outputs', 'apk', 'release'), /\.apk$/);
       if (!f) return fail('APK 를 찾지 못했습니다 (android/build/outputs/apk/release)');
@@ -642,7 +657,7 @@ ipcMain.handle('features:repos', wrap(({ repo }) => {
   // 가져올 수 있는 저장소: 지금 게임 저장소 옆(game/)의 Pixel Dungeon 계열 저장소 (Dungeon.java 가 있는 것)
   const dirs = new Set(); const add = d => { try { for (const e of fs.readdirSync(d, { withFileTypes: true })) if (e.isDirectory() && !e.name.startsWith('.')) dirs.add(path.join(d, e.name)); } catch (_) { /* 없음 */ } };
   if (repo) add(path.dirname(path.resolve(repo)));
-  add(path.join(__dirname, '..', 'game'));
+  add(path.join(appDir(), 'game'));
   const out = [];
   for (const d of dirs) { if (repo && path.resolve(d) === path.resolve(repo)) continue; try { if (!fs.existsSync(path.join(require('./runtime-adapt').gameJavaDir(d), 'Dungeon.java'))) continue; } catch (_) { continue; } let label = path.basename(d); try { const m = /appName\s*=\s*['"]([^'"]+)['"]/.exec(fs.readFileSync(path.join(d, 'build.gradle'), 'utf8')); if (m) label = m[1]; } catch (_) { /* 이름 없음 */ } out.push({ dir: d, label, name: path.basename(d) }); }
   return out.sort((a, b) => a.label.localeCompare(b.label));
