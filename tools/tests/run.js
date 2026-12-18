@@ -1181,6 +1181,61 @@ test('공격 모션 런타임 연결: MakerSwing 이 MakerAtkMotion 으로 자�
   assert.ok(/public void destroy\(\)/.test(src) || /killAndErase\(\)/.test(src), '끝나면 정리');
 });
 
+// ------------------------------------------------------------ WFC 자동 생성 (editor/renderer/js/wfc.js)
+test('WFC 겹침 모델: 결과의 모든 N×N 창이 예시(회전 · 뒤집기 포함)에 있음 · 같은 씨앗 = 같은 결과', () => {
+  const G = require(path.join(ROOT, 'editor', 'renderer', 'js', 'wfc.js'));
+  const S = G.sampleOf('caves'), N = 3, W = 30, H = 22;
+  const m = new G.OverlappingModel(S, { N, width: W, height: H });
+  const r = G.overlapping({ model: m, seed: 5, tries: 10 });
+  assert.ok(r.ok, '풀리지 않음');
+  const pats = new Set(m.patterns.map(p => p.map(c => m.colors[c]).join(',')));
+  for (let y = 0; y + N <= H; y++) for (let x = 0; x + N <= W; x++) {
+    const w = []; for (let dy = 0; dy < N; dy++) for (let dx = 0; dx < N; dx++) w.push(r.data[(y + dy) * W + x + dx]);
+    assert.ok(pats.has(w.join(',')), `(${x},${y}) 창이 예시에 없음`);
+  }
+  const again = G.overlapping({ model: new G.OverlappingModel(S, { N, width: W, height: H }), seed: 5, tries: 10 });
+  eq(again.data, r.data);
+  return `패턴 ${m.T}개 · 시도 ${r.tries}번`;
+});
+test('WFC 칸 고정: 고정한 칸은 그 값 · 예시에 없는 값은 오류', () => {
+  const G = require(path.join(ROOT, 'editor', 'renderer', 'js', 'wfc.js'));
+  const W = 24, H = 18, fixed = new Array(W * H).fill(-1);
+  for (let x = 0; x < W; x++) { fixed[x] = 'wall'; fixed[(H - 1) * W + x] = 'wall'; }
+  for (let y = 0; y < H; y++) { fixed[y * W] = 'wall'; fixed[y * W + W - 1] = 'wall'; }
+  for (let y = 6; y < 11; y++) for (let x = 8; x < 15; x++) fixed[y * W + x] = 'floor';
+  const r = G.overlapping({ sample: G.sampleOf('caves'), N: 3, width: W, height: H, seed: 1, tries: 10, fixed });
+  assert.ok(r.ok);
+  fixed.forEach((v, i) => { if (v !== -1) assert.strictEqual(r.data[i], v, '칸 ' + i); });
+  assert.throws(() => G.overlapping({ sample: G.sampleOf('caves'), N: 3, width: W, height: H, seed: 1, fixed: [...fixed.slice(0, -1), 'lava'] }), /예시 맵에 없습니다/);
+});
+test('WFC 맵 생성: 구조 4가지 × 씨앗 — 둘레 벽 · 지나갈 곳 하나로 이어짐 · 입구 1 · 출구 1 · 같은 씨앗 = 같은 결과', () => {
+  const G = require(path.join(ROOT, 'editor', 'renderer', 'js', 'wfc.js'));
+  const user = G.fromSpd(['##########', '#....#...#', '#.~~.#.;.#', '#.~~...;.#', '#....#...#', '##########'].join('').split('').map(c => ({ '#': 4, '.': 1, '~': 29, ';': 15 })[c]));
+  const out = [];
+  for (const structure of ['mixed', 'caves', 'rooms', 'sample']) for (const seed of [1, 2, 3]) for (const [W, H] of [[24, 18], [48, 32]]) {
+    const o = { width: W, height: H, seed, structure, sample: { w: 10, h: 6, data: user } };
+    const r = G.generate(o), c = r.cells;
+    for (let x = 0; x < W; x++) assert.ok(c[x] === 'wall' && c[(H - 1) * W + x] === 'wall', `${structure}/${seed} 둘레`);
+    for (let y = 0; y < H; y++) assert.ok(c[y * W] === 'wall' && c[y * W + W - 1] === 'wall', `${structure}/${seed} 둘레`);
+    assert.strictEqual(G.regions(c, W, H, {}).sizes.length, 1, `${structure}/${seed} ${W}×${H} 이어짐`);
+    assert.strictEqual(c.filter(k => k === 'entrance').length, 1); assert.strictEqual(c.filter(k => k === 'exit').length, 1);
+    assert.ok(r.info.stairDistance > 0);
+    eq(G.generate(o).cells, c, '같은 씨앗');
+    if (seed === 1 && W === 48) out.push(`${structure}: 패턴 ${r.info.patterns} · 시도 ${r.info.wfcTries}${r.info.fallback ? ' · 대체 동굴' : ''}`);
+  }
+  return out.join(' / ');
+});
+test('WFC 변환: 종류 ↔ SPD 지형 번호 · 모르는 번호는 그대로 · 47타일 이웃 비트', () => {
+  const G = require(path.join(ROOT, 'editor', 'renderer', 'js', 'wfc.js'));
+  const ctx = env.load();
+  for (const [k, v] of Object.entries(G.SPD)) assert.ok(ctx.PDM.TERRAIN_BY_ID[v], `${k} → ${v} 가 PDM.TERRAIN 에 없음`);
+  eq(G.toSpd(G.fromSpd([4, 1, 29, 2, 15, 0, 7, 8, 25, -1])), [4, 1, 29, 2, 15, 0, 7, 8, 25, 4]);
+  const cells = ['wall', 'wall', 'wall', 'wall', 'floor', 'wall', 'wall', 'wall', 'wall'];
+  assert.strictEqual(G.neighborMask(cells, 3, 3, 1, 0), 0xFF & ~(1 << 2), '아래(S = 4)만 다름');
+  assert.strictEqual(G.neighborMask(cells, 3, 3, 1, 1), 0);
+  assert.ok(ctx.PDM.wfc && ctx.PDM.wfc.generate, '편집기에서 PDM.wfc');
+});
+
 // ------------------------------------------------------------ 실행
 (async () => {
   const only = process.argv[2];

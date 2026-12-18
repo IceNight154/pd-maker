@@ -14,6 +14,8 @@ Shattered Pixel Dungeon(SPD) 기반 게임을 **코드 없이** 만드는 도구
 | `node tools/tests/run.js` | 회귀 테스트 (Node 만 — 표 일치 · 저장/불러오기 · 백업 · 영역 편집 · 검사 · 자동 생성 배치 방식) |
 | `NODE_PATH=$(npm root -g) node tools/tests/ui-map.js` | 맵 편집기 UI 테스트 (웹 모드 + Playwright · Chromium) |
 | `NODE_PATH=$(npm root -g) node tools/tests/ui-editor.js` | 편집기 셸(패널 · 상태 줄 · 단축키) · 이벤트 편집기 UI 테스트 |
+| `NODE_PATH=$(npm root -g) node tools/tests/ui-wfc.js` | WFC 자동 생성 창 (미리보기 · 구조 · 씨앗 · 적용 · 실행 취소 · 이 맵을 예시로) |
+| [docs/WFC-MAP-GENERATION.md](docs/WFC-MAP-GENERATION.md) | WFC 맵 자동 생성 — 알고리즘 출처 · 생성 순서 · 47타일 자동 타일용 출력 · 임시 리소스 후보와 라이선스 |
 | `NODE_PATH=$(npm root -g) node tools/tests/ui-layers.js` | 타일 레이어 보존 10단계 (위 레이어 편집이 아래 레이어를 지우지 않는지) |
 | `NODE_PATH=$(npm root -g) node tools/tests/ui-stability.js` | UI 밀림 회귀 (동작 전후 자리 · 크기 · 스크롤 · 넘침 · 처리기 수) |
 | `NODE_PATH=$(npm root -g) node tools/tests/ui-dialogue.js` | 대사 글꼴 · 연출 탭 · 미리보기 · 테스트 플레이 실행 환경 UI |
