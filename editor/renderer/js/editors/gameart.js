@@ -183,7 +183,8 @@
     if (!t.image) {   // 그림 없는 타일 = 지형 + 효과
       if (t.terrain >= 0) PDM.assets.drawTerrain(g, tilesImg || null, t.terrain, x, y, s); mark(); return Promise.resolve(null);
     }
-    return PDM.assets.load(t.image).then(img => { if (!img) return; const z = Math.max(1, t.size || 16); g.imageSmoothingEnabled = false; g.drawImage(img, (t.x || 0) * z, (t.y || 0) * z, z, z, x, y, s, s); mark(); return img; });
+    const c = PDM.autotile && PDM.autotile.isAuto(t) ? PDM.autotile.previewCell(t) : { x: t.x || 0, y: t.y || 0 };   // 자동 타일: 외톨이 모양 칸
+    return PDM.assets.load(t.image).then(img => { if (!img) return; const z = Math.max(1, t.size || 16); g.imageSmoothingEnabled = false; g.drawImage(img, c.x * z, c.y * z, z, z, x, y, s, s); mark(); return img; });
   };
   /** 게임 효과 (런타임 MakerUserTiles.make) */
   PDM.GAME_TILE_FX = { sink: '하수도 배수구 물방울', torch: '감옥 횃불 (불꽃 + 빛무리)', vein: '동굴 광맥 반짝임', smoke: '도시 연기', greenflame: '도시 초록 불꽃', stream: '전당 물 김',
@@ -234,7 +235,8 @@
             g.strokeStyle = 'rgba(255,255,255,.15)'; g.beginPath();
             for (let x = 0; x <= img.width; x += z) { g.moveTo(x * k + .5, 0); g.lineTo(x * k + .5, pick.height); }
             for (let y = 0; y <= img.height; y += z) { g.moveTo(0, y * k + .5); g.lineTo(pick.width, y * k + .5); }
-            g.stroke(); g.strokeStyle = '#ffd166'; g.lineWidth = 2; g.strokeRect((t.x || 0) * z * k + 1, (t.y || 0) * z * k + 1, z * k - 2, z * k - 2);
+            const AL = PDM.autotile.layout(t) || { cols: 1, rows: 1 };   // 자동 타일: 묶음 전체 (47 = 8×6칸)
+            g.stroke(); g.strokeStyle = '#ffd166'; g.lineWidth = 2; g.strokeRect((t.x || 0) * z * k + 1, (t.y || 0) * z * k + 1, AL.cols * z * k - 2, AL.rows * z * k - 2);
             pick.onclick = e => { const r = pick.getBoundingClientRect(), sx = pick.width / r.width; const cx = Math.floor((e.clientX - r.left) * sx / k / z), cy = Math.floor((e.clientY - r.top) * sx / k / z); store.edit('world', '사용자 타일 칸', w => { const o = w.userTiles[i]; o.x = cx; o.y = cy; }); };
           });
           PDM.drawUserTile(prev.getContext('2d'), t, 0, 0, 48);
@@ -249,6 +251,8 @@
             row(F.image('world', [...p, 'image'], { label: '그림 (타일셋 · 아무 PNG)', sub: 'tiles', rerender: true }),
               h('div', { class: 'field' }, h('span', { class: 'fl' }, '타일셋에서 고르기'), h('select', { onchange: e => { const v = e.target.value; if (v) store.edit('world', '사용자 타일 그림', w => { w.userTiles[i].image = v; }); } },
                 h('option', { value: '' }, '(테마 타일셋 · 물 그림 …)'), themeSheets.map(([v, n]) => h('option', { value: v, selected: v === t.image }, n))))),
+            !t.flow ? row(F.select('world', [...p, 'autotile'], { '47': '47타일 자동 타일 (8×6칸 — 8방향 · 안쪽 모서리)', '16': '16타일 자동 타일 (4×4칸 — 4방향)' }, { label: '자동 타일 (칠하면 이웃을 보고 그림 칸을 고름)', empty: '(보통 타일 — 한 칸)', rerender: true }),
+              PDM.autotile.isAuto(t) ? F.text('world', [...p, 'autoGroup'], { label: '이어지는 묶음 (같은 이름의 자동 타일끼리 이어짐 · 비우면 같은 타일끼리)' }) : null) : null,
             row(F.bool('world', [...p, 'flow'], { label: '물처럼 흐르게 (그림 전체를 이어 붙여 흐름 — 물 그림에)', rerender: true }),
               t.flow ? F.num('world', [...p, 'flowX'], { label: '가로 흐름 (px/초)', step: 1, def: 0 }) : null,
               t.flow ? F.num('world', [...p, 'flowY'], { label: '세로 흐름 (px/초, 게임 물 -5)', step: 1, def: -5 }) : null),
@@ -263,7 +267,7 @@
               h('div', { class: 'field' }, h('span', { class: 'fl' }, ' '), h('button', { class: 'btn sm', onclick: () => PDM.tabs.open('effects') }, '이펙트 편집…'))),
             row(F.text('world', [...p, 'title'], { label: '살펴보기 이름 (비우면 지형 이름)', rerender: true }), F.text('world', [...p, 'desc'], { label: '살펴보기 설명 (비우면 지형 설명)' })),
             t.image && t.flow ? h('p', { class: 'hint' }, '흐르는 그림 — 그림 전체가 칸들에 이음매 없이 이어져 흐릅니다 (가로 · 세로 크기는 16 · 32 · 64 처럼 2의 거듭제곱이 안전 — 게임 물은 32×32). 효과 · 살펴보기 이름도 함께 쓸 수 있습니다.')
-              : t.image ? h('div', {}, h('div', { class: 'fl mt-2' }, '칸 고르기 — 그림을 누르세요'), pick)
+              : t.image ? h('div', {}, h('div', { class: 'fl mt-2' }, PDM.autotile.isAuto(t) ? `묶음의 왼쪽 위 칸 고르기 — 그림을 누르세요 (${PDM.autotile.kindOf(t)}타일: GameMaker 자동 타일 템플릿 순서)` : '칸 고르기 — 그림을 누르세요'), pick)
               : h('p', { class: 'hint' }, '그림 없음 — 게임이 지형(칠할 때 지형)의 원래 그림을 그리고 효과만 더합니다. 위 "그림"에 타일셋 · PNG 를 넣으면 그 칸 그림을 덮습니다.'),
             h('div', { class: 'btnbar mt-3' },
               h('button', { class: 'btn sm', onclick: async () => { const img = await PDM.assets.load(t.image); if (!img) { toast('그림을 먼저 정하세요', 'bad'); return; }

@@ -463,7 +463,7 @@
       function pickUtile(id) { ui.utile = id; if (id) pushRecent('u', id); setTarget('layer', ui.tileLayer); if (ui.tool !== 'utile') setTool(['rect', 'fill'].includes(ui.tool) ? ui.tool : 'pen', true); drawPalette(); drawTools(); }
       // ---- 8차: 레이어 타일 목록 (PDM.layerTiles) — 고른 레이어에 놓을 타일 · 추가(타일셋 영역 · 이미지 · 새로 그리기 · 복제) · 순서 · 삭제 · 검사
       //   레이어 편집 중에는 "그릴 것"이 이 목록 — 지형 타일 격자는 숨기고 지형 편집은 버튼으로만 바꿈 (대상이 저절로 바뀌지 않음)
-      const LT = PDM.layerTiles;
+      const LT = PDM.layerTiles, AT = PDM.autotile;
       /** 이 맵 테마의 타일셋 그림 경로 (게임 테마 · 사용자 테마 — 없으면 바탕 테마) */
       function themeSheet() {
         const t = PDM.THEMES[theme]; if (t) return 'game:' + t.tiles;
@@ -556,6 +556,94 @@
         PDM.assets.invalidate && PDM.assets.invalidate(out);
         editLT('레이어 타일 추가 (새로 그림)', w => LT.add(w, lid, { id, name: name || '새 타일', image: out, x: 0, y: 0, size: 16, terrain: -2, over: false, fx: '', category: ui.ltCat || '' }).id);
       }
+      /** 자동 타일 (47타일 블롭 · 16타일) 추가 — 그림(새 템플릿 · 이미지 · 테마 타일셋) + 묶음의 왼쪽 위 칸 + 칠할 때 지형.
+       *  칠하면 같은 레이어의 이웃(8방향)을 보고 묶음에서 칸을 고름 (PDM.autotile · 런타임 MakerAutoTile) */
+      async function addAutoTile() {
+        const lid = ui.tileLayer, lay = LAYERS().find(l => l.id === lid), id = PDM.uid('ut');
+        const st = { kind: '47', src: 'template', image: '', size: 16, x: 0, y: 0, img: null, fill: '#8c8c8c', edge: '#c8c8c8' };
+        const cvs = h('canvas', { class: 'checker lt-pick', 'aria-label': '묶음의 왼쪽 위 칸 고르기' }), info = h('div', { class: 'hint' });
+        const kindSel = h('select', { 'aria-label': '자동 타일 종류' }, h('option', { value: '47' }, '47타일 (8방향 · 안쪽 모서리까지)'), h('option', { value: '16' }, '16타일 (4방향 · 변만)'));
+        const sizeSel = h('select', { 'aria-label': '칸 크기' }, [8, 16, 32, 48, 64].map(v => h('option', { value: v, selected: v === 16 }, v + 'px')));
+        const fillIn = h('input', { type: 'color', value: st.fill, 'aria-label': '템플릿 안쪽 색' }), edgeIn = h('input', { type: 'color', value: st.edge, 'aria-label': '템플릿 테두리 색' });
+        const nameIn = h('input', { type: 'text', placeholder: '예: 풀밭 · 돌길 · 물가', 'aria-label': '이름' });
+        const catIn = h('input', { type: 'text', value: ui.ltCat || '', placeholder: '분류', 'aria-label': '분류' });
+        const groupIn = h('input', { type: 'text', placeholder: '비우면 같은 타일끼리만', 'aria-label': '이어지는 묶음 이름' });
+        const terrSel = h('select', { 'aria-label': '칠할 때 지형' }, h('option', { value: -2 }, '지형 그대로 (그림만 덮음)'), ...PDM.TERRAIN.filter(t => !t.legacy).map(t => h('option', { value: t.id }, `${PDM.terrainName(t, up)} (${t.id})`)));
+        const editAfter = h('input', { type: 'checkbox', checked: true });
+        const srcBtns = h('div', { class: 'pal-row' });
+        const L = () => AT.LAYOUT[st.kind];
+        const makeTemplate = () => {   // 지금 종류 · 칸 크기 · 색으로 템플릿 그림 (저장은 추가할 때)
+          const p = AT.templatePixels(st.kind, st.size, { fill: st.fill, edge: st.edge });
+          const c = h('canvas', { width: p.width, height: p.height }); c.getContext('2d').putImageData(new ImageData(p.data, p.width, p.height), 0, 0);
+          st.img = c; st.image = ''; st.x = 0; st.y = 0;
+        };
+        const draw = () => {
+          const img = st.img; if (!img) { info.textContent = '그림을 고르세요.'; return; }
+          const z = st.size, k = img.width <= 160 ? 3 : img.width <= 320 ? 2 : 1, l = L();
+          cvs.width = img.width * k; cvs.height = img.height * k;
+          const g = cvs.getContext('2d'); g.imageSmoothingEnabled = false; g.drawImage(img, 0, 0, cvs.width, cvs.height);
+          g.strokeStyle = 'rgba(255,255,255,.18)'; g.beginPath();
+          for (let x = 0; x <= img.width; x += z) { g.moveTo(x * k + .5, 0); g.lineTo(x * k + .5, cvs.height); }
+          for (let y = 0; y <= img.height; y += z) { g.moveTo(0, y * k + .5); g.lineTo(cvs.width, y * k + .5); }
+          g.stroke();
+          const bad = AT.checkDims({ autotile: st.kind, x: st.x, y: st.y, size: z }, { width: img.width, height: img.height });
+          g.strokeStyle = bad ? '#ff5a6a' : '#ffd166'; g.lineWidth = 2; g.strokeRect(st.x * z * k + 1, st.y * z * k + 1, l.cols * z * k - 2, l.rows * z * k - 2);
+          info.textContent = bad ? '⚠ ' + bad : `묶음: 칸 (${st.x}, ${st.y}) 부터 ${l.cols}×${l.rows}칸 · ${st.kind}개 그림 · 그림 ${img.width}×${img.height}${st.src === 'template' ? ' — 새 템플릿 (추가하면 assets/tiles 에 저장)' : ''}`;
+        };
+        const setSrc = async (src, image) => {
+          st.src = src;
+          if (src === 'template') makeTemplate();
+          else {
+            const img = await PDM.assets.load(image).catch(() => null);
+            if (!img) { toast('그림을 불러올 수 없습니다: ' + image, 'bad'); return; }
+            st.img = img; st.image = image; st.x = 0; st.y = 0;
+          }
+          fillIn.disabled = edgeIn.disabled = src !== 'template';
+          [...srcBtns.children].forEach(b => b.classList.toggle('on', b.dataset.src === src));
+          draw();
+        };
+        srcBtns.append(
+          h('button', { class: 'btn xs on', 'data-src': 'template', title: '템플릿 모양(테두리 띠 · 안쪽 모서리)으로 새 그림 — 이 위에 직접 그리면 됨', onclick: () => setSrc('template') }, '◩ 새 템플릿 그림'),
+          h('button', { class: 'btn xs', 'data-src': 'file', title: '47타일(8×6칸) · 16타일(4×4칸) 순서로 그린 PNG', onclick: async () => { const f = await PDM.ui.pickImage('tiles'); if (f) { PDM.assets.invalidate && PDM.assets.invalidate(f); setSrc('file', f); } } }, '⤓ 이미지 가져오기'),
+          h('button', { class: 'btn xs', 'data-src': 'theme', title: `이 맵 테마의 타일셋(${themeSheet()})에서 묶음 고르기`, onclick: () => setSrc('theme', themeSheet()) }, '▦ 테마 타일셋'));
+        kindSel.onchange = () => { st.kind = kindSel.value; if (st.src === 'template') makeTemplate(); draw(); };
+        sizeSel.onchange = () => { st.size = +sizeSel.value; if (st.src === 'template') makeTemplate(); else { st.x = 0; st.y = 0; } draw(); };
+        fillIn.oninput = () => { st.fill = fillIn.value; makeTemplate(); draw(); };
+        edgeIn.oninput = () => { st.edge = edgeIn.value; makeTemplate(); draw(); };
+        cvs.addEventListener('pointerdown', e => {
+          if (!st.img || st.src === 'template') return;
+          const r = cvs.getBoundingClientRect(), sx = cvs.width / r.width, k = cvs.width / st.img.width;
+          st.x = Math.max(0, Math.floor((e.clientX - r.left) * sx / k / st.size)); st.y = Math.max(0, Math.floor((e.clientY - r.top) * sx / k / st.size)); draw();
+        });
+        makeTemplate(); draw();
+        const box = h('div', { class: 'lt-import' },
+          h('p', { class: 'hint' }, `레이어 「${lay ? lay.name : lid}」에 자동 타일을 추가합니다. 칠하면 이웃한 같은 타일을 보고 47(또는 16)가지 그림 중 맞는 칸을 저절로 고릅니다 — 게임에서도 똑같이. 그림은 GameMaker 의 47 자동 타일 템플릿 순서(8×6칸)를 따릅니다. 그림의 묶음 왼쪽 위 칸을 누르세요.`),
+          h('div', { class: 'row' }, h('label', { class: 'field' }, h('span', { class: 'fl' }, '종류'), kindSel), h('label', { class: 'field' }, h('span', { class: 'fl' }, '그림의 한 칸 크기'), sizeSel),
+            h('label', { class: 'field' }, h('span', { class: 'fl' }, '템플릿 색 (안 · 테두리)'), h('span', { class: 'hstack' }, fillIn, edgeIn))),
+          srcBtns, h('div', { class: 'lt-pick-wrap' }, cvs), info,
+          h('div', { class: 'row' },
+            h('label', { class: 'field' }, h('span', { class: 'fl' }, '이름'), nameIn), h('label', { class: 'field' }, h('span', { class: 'fl' }, '분류'), catIn)),
+          h('div', { class: 'row' },
+            h('label', { class: 'field' }, h('span', { class: 'fl' }, '칠할 때 지형 (판정)'), terrSel), h('label', { class: 'field', title: '같은 이름을 적은 자동 타일끼리도 이어짐 (예: 풀 두 가지)' }, h('span', { class: 'fl' }, '이어지는 묶음'), groupIn)),
+          h('label', { class: 'hstack' }, editAfter, h('span', {}, '추가한 뒤 그림 편집기 열기 (새 템플릿일 때)')));
+        const ok = await PDM.ui.modal('자동 타일 추가 (47타일)', box, [['취소', null], ['레이어에 추가', () => true, 'pri']]);
+        if (!ok) return;
+        const bad = st.img ? AT.checkDims({ autotile: st.kind, x: st.x, y: st.y, size: st.size }, { width: st.img.width, height: st.img.height }) : '그림이 없습니다';
+        if (bad) { toast(bad, 'bad'); return; }
+        let image = st.image;
+        if (st.src === 'template') {
+          image = `assets/tiles/autotile_${id}.png`;
+          try { await pdm.writeDataURL(store.abs(image), st.img.toDataURL('image/png')); } catch (err) { toast('템플릿 그림 저장 실패: ' + err.message, 'bad'); return; }
+          PDM.assets.invalidate && PDM.assets.invalidate(image);
+        }
+        const name = nameIn.value.trim() || `자동 타일 ${st.kind}`, tdef = { id, name, image, x: st.x, y: st.y, size: st.size, autotile: st.kind, terrain: +terrSel.value, over: false, fx: '', category: catIn.value.trim() };
+        if (groupIn.value.trim()) tdef.autoGroup = groupIn.value.trim();
+        editLT('자동 타일 추가', w => LT.add(w, lid, tdef).id);
+        if (st.src === 'template' && editAfter.checked) {
+          const out = await PDM.editPixelsModal(`자동 타일 그림 — ${name} (${AT.LAYOUT[st.kind].cols}×${AT.LAYOUT[st.kind].rows}칸)`, image, st.img.width, st.img.height, st.size, null, {});
+          if (out) { PDM.assets.invalidate && PDM.assets.invalidate(out); utImgs.delete(image); ltDims.delete(image); if (out !== image) editLT('자동 타일 그림', w => { const t = (w.userTiles || []).find(x => x.id === id); if (t) t.image = out; return id; }); else { drawPalette(); paint(); } }
+        }
+      }
       /** 타일 삭제 — 놓인 칸이 있으면 알려 주고 "목록에서만 빼기"를 권함 */
       async function deleteLayerTile(id) {
         const t = utDef(id); if (!t) return;
@@ -604,11 +692,13 @@
           h('button', { class: 'btn xs pri', title: `이 맵 테마의 타일셋(${themeSheet()})에서 칸을 골라 타일로`, onclick: () => importRegion(themeSheet(), '타일셋에서 가져오기') }, '▦ 타일셋에서 가져오기'),
           h('button', { class: 'btn xs', title: 'PNG 를 프로젝트 assets/tiles 로 가져와 칸을 골라 타일로', onclick: importImage }, '⤓ 이미지 가져오기'),
           h('button', { class: 'btn xs', title: '빈 16×16 그림을 직접 그려 타일로', onclick: drawNewTile }, '✎ 새로 그리기'),
+          h('button', { class: 'btn xs', title: '47타일 자동 타일 — 칠하면 이웃을 보고 테두리 · 모서리 그림을 저절로 고름', onclick: addAutoTile }, '◩ 자동 타일 (47)'),
           others.length ? PDM.ui.dropBtn(`다른 타일 (${others.length})`, () => others.map(t => ({ label: `${t.name || t.id}${t.category ? ' · ' + t.category : ''}`, run: () => editLT('레이어 목록에 타일 붙이기', w2 => { LT.attach(w2, lid, t.id); return t.id; }) })), { cls: 'btn xs', title: '다른 레이어용으로 만든 사용자 타일을 이 레이어 목록에도' }) : null);
         const empty = !L.tiles.length ? h('div', { class: 'lt-empty' },
           h('p', {}, `레이어 「${lname}」에 놓을 타일이 아직 없습니다.`),
           h('div', { class: 'pal-row' },
             h('button', { class: 'btn xs pri', onclick: drawNewTile }, '＋ 타일 추가'),
+            h('button', { class: 'btn xs', onclick: addAutoTile }, '◩ 자동 타일 (47)'),
             h('button', { class: 'btn xs', onclick: () => importRegion(themeSheet(), '타일셋에서 가져오기') }, '▦ 타일셋에서 가져오기'),
             h('button', { class: 'btn xs', onclick: importImage }, '⤓ 이미지 가져오기'))) : null;
         let selBox = null;
@@ -620,7 +710,7 @@
             onchange: e => { const v = Math.max(0, Math.min(1, +e.target.value)); editLT('타일 불투명도', w2 => { const t = (w2.userTiles || []).find(x => x.id === sel.id); if (t) { if (!Number.isFinite(v) || v >= 1) delete t.alpha; else t.alpha = Math.round(v * 100) / 100; } }); } });
           const idx = L.all ? -1 : L.tiles.indexOf(sel);
           selBox = h('div', { class: 'lt-sel' },
-            h('div', { class: 'lt-sel-head' }, h('b', {}, sel.name || sel.id), h('span', { class: 'hint' }, ` ${sel.image ? `${sel.image.split('/').pop()} (${sel.x || 0}, ${sel.y || 0}) · ${Math.max(1, sel.size || 16)}px` : '그림 없음 (지형 그림)'} · 이 맵 ${u}칸`)),
+            h('div', { class: 'lt-sel-head' }, h('b', {}, sel.name || sel.id), h('span', { class: 'hint' }, ` ${sel.image ? `${sel.image.split('/').pop()} (${sel.x || 0}, ${sel.y || 0}) · ${Math.max(1, sel.size || 16)}px` : '그림 없음 (지형 그림)'}${AT.isAuto(sel) ? ` · ◩ ${AT.kindOf(sel)}타일 자동${sel.autoGroup ? ' · 묶음 ' + sel.autoGroup : ''}` : ''} · 이 맵 ${u}칸`)),
             h('datalist', { id: 'lt-cats' }, ...LT.categories(UT()).map(c => h('option', { value: c }))),
             h('div', { class: 'lt-sel-fields' },
               h('label', {}, h('span', { class: 'fl' }, '이름'), nameIn), h('label', {}, h('span', { class: 'fl' }, '분류'), catIn), h('label', {}, h('span', { class: 'fl' }, '불투명도'), alphaIn)),
@@ -991,7 +1081,7 @@
           if (img === undefined) { utImgs.set(t.image, null); PDM.assets.load(t.image).then(im => { utImgs.set(t.image, im || false); if (im) paint(); }); continue; }
           if (!img) continue;
           if (t.flow) { const cx = i % W, cy = Math.floor(i / W), sx = (cx * 16) % img.width, sy = (cy * 16) % img.height; g.drawImage(img, sx, sy, Math.min(16, img.width - sx), Math.min(16, img.height - sy), cx * s, cy * s, s, s); }   // 흐르는 그림: 게임처럼 이어 붙임 (멈춘 모습)
-          else { const z = Math.max(1, t.size || 16), ga = g.globalAlpha; if (typeof t.alpha === 'number' && t.alpha < 1) g.globalAlpha = ga * Math.max(0, t.alpha); g.drawImage(img, (t.x || 0) * z, (t.y || 0) * z, z, z, (i % W) * s, Math.floor(i / W) * s, s, s); g.globalAlpha = ga; }   // 8차: 타일 불투명도 (런타임 MakerUserTiles.render 와 같음)
+          else { const z = Math.max(1, t.size || 16), ga = g.globalAlpha, c = AT.isAuto(t) ? AT.frameAt(t, arr, W, H, i, utDef) : { x: t.x || 0, y: t.y || 0 }; if (typeof t.alpha === 'number' && t.alpha < 1) g.globalAlpha = ga * Math.max(0, t.alpha); g.drawImage(img, c.x * z, c.y * z, z, z, (i % W) * s, Math.floor(i / W) * s, s, s); g.globalAlpha = ga; }   // 자동 타일: 같은 레이어의 이웃으로 칸을 고름 (런타임 MakerAutoTile 과 같음)   // 8차: 타일 불투명도 (런타임 MakerUserTiles.render 와 같음)
           if (t.fx || t.gameFx) { g.font = `bold ${Math.max(7, s * .45)}px sans-serif`; g.textAlign = 'right'; g.textBaseline = 'top'; g.fillStyle = '#ffe27a'; g.fillText('✦', (i % W) * s + s - 1, Math.floor(i / W) * s); }
           if (l.solid && l.id === ui.tileLayer && ui.tool === 'utile') { g.strokeStyle = 'rgba(255,90,90,.75)'; g.lineWidth = 1; g.strokeRect((i % W) * s + 1.5, Math.floor(i / W) * s + 1.5, s - 3, s - 3); }   // 막는 레이어: 칠한 칸 빨간 테두리
         }

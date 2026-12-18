@@ -4,6 +4,7 @@
  *                            fx (effects.json id — 그 칸에서 계속 재생), gameFx (게임 효과: sink · torch · vein · smoke · greenflame · stream · alchemy · sacrificial · healing),
  *                            title · desc (살펴보기 창의 이름 · 설명 — 비우면 지형 그대로) }]
  *   category (편집기 팔레트 분류 — 런타임은 안 씀) · alpha (0~1, 8차 — 그 타일을 그 불투명도로)
+ *   autotile ("47" | "16") · autoGroup · autoEdge = 자동 타일: x · y 는 묶음의 왼쪽 위 칸, 이웃(같은 레이어)을 보고 칸을 고름 (MakerAutoTile)
  *   flow (true) · flowX · flowY (px/초 — 물은 0, -5) = 그림 전체를 칸에 이어 붙여 물처럼 흐르게 (FlowTiles — 물 그림을 타일로 쓸 때)
  *   그림이 없는(image "") 타일 = 지형 + 효과만 (희생의 재단 · 연금술 솥 · 배수구처럼 "효과가 붙은 타일")
  *   노드 · 방 템플릿  layers.tiles { 레이어 id: [칸 → 타일 id] } (예전 layers.utile = base 레이어) — 레이어 정의 · 읽기는 MakerTileLayers.
@@ -129,7 +130,12 @@ public class MakerUserTiles extends CustomTilemap {
 				String gk = layer + "|" + img + "|" + sz + "|" + ov + "|" + rd[0] + "|" + rd[1] + "|" + rd[2] + "|" + rd[3];
 				MakerUserTiles g = groups.get(gk);
 				if (g == null) { g = new MakerUserTiles(); g.image = img; g.size = sz; g.over = ov; g.layer = layer; g.ox = rd[0]; g.oy = rd[1]; g.alpha = rd[2]; g.add = rd[3] > 0; g.setRect(0, 0, l.width(), l.height()); groups.put(gk, g); lists.put(gk, new java.util.ArrayList<>()); }
-				lists.get(gk).add(new int[]{ cell, img.isEmpty() ? -1 : d.getInt("x", 0) + d.getInt("y", 0) * cols });
+				int frame = -1;
+				if (!img.isEmpty()) {
+					if (MakerAutoTile.kind(d) != null) { int[] ac = MakerAutoTile.cell(d, e.getValue(), all.get(layer), cell, l.width(), l.height()); frame = ac[0] + ac[1] * cols; }   // 자동 타일: 같은 레이어의 이웃으로 칸을 고름
+					else frame = d.getInt("x", 0) + d.getInt("y", 0) * cols;
+				}
+				lists.get(gk).add(new int[]{ cell, frame });
 				g.idList.add(e.getValue());
 			}
 			}

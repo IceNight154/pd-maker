@@ -5,6 +5,7 @@
 //      tiles 는 편집기만 씀 — 런타임은 칸마다 적힌 타일 id 를 그대로 그리므로 목록에서 빼도 이미 놓은 칸은 바뀌지 않음
 //    사용자 타일에 더한 칸 (모두 선택): category (분류 — 팔레트 걸러 보기) · alpha (0~1 — 런타임 MakerUserTiles.render 가 그 칸의 불투명도로)
 //    타일셋에서 가져온 타일 = 그림 경로 + 칸(x, y) + 칸 크기를 가리킴 (그림을 복사하지 않음 — 같은 칸이면 이미 있는 타일을 다시 씀)
+//    자동 타일 (autotile '47' · '16' — PDM.autotile): x · y = 묶음의 왼쪽 위 칸. 칸 검사는 묶음 전체 · 타일셋 영역 가져오기는 자동 타일을 다시 쓰지 않음
 //    모두 순수 함수 (w = world 데이터) — 맵 편집기 팔레트 · 회귀 테스트(tools/tests/run.js) 공용. store.edit 안에서 부름
 // ================================================================
 (function () {
@@ -39,7 +40,7 @@
   }
   /** 같은 그림의 같은 칸(크기까지)을 가리키는 타일 (타일셋에서 가져오기가 다시 씀) */
   function findRegion(w, image, size, x, y) {
-    return tilesOf(w).find(t => t.image === image && !t.flow && Math.max(1, t.size || 16) === size && (t.x || 0) === x && (t.y || 0) === y) || null;
+    return tilesOf(w).find(t => t.image === image && !t.flow && !(PDM.autotile && PDM.autotile.isAuto(t)) && Math.max(1, t.size || 16) === size && (t.x || 0) === x && (t.y || 0) === y) || null;
   }
   /** 그림의 한 칸을 가리키는 새 타일 정의 (지형은 그대로 — 그림만 덮음) */
   function regionTile(w, image, size, x, y, name, category) {
@@ -114,7 +115,9 @@
     if (t.alpha != null && !(t.alpha >= 0 && t.alpha <= 1)) out.push(`불투명도 ${t.alpha} — 0~1 이어야 합니다`);
     if (!dims || t.flow) return out;
     const z = Math.max(1, t.size || 16), x = t.x || 0, y = t.y || 0;
-    if (!(Number.isInteger(x) && Number.isInteger(y)) || x < 0 || y < 0 || (x + 1) * z > dims.width || (y + 1) * z > dims.height)
+    const auto = PDM.autotile && PDM.autotile.isAuto(t) ? PDM.autotile.checkDims(t, dims) : null;   // 자동 타일: 묶음 전체(47 = 8×6 칸)가 그림 안에
+    if (auto) out.push(auto);
+    else if (auto === null && (!(Number.isInteger(x) && Number.isInteger(y)) || x < 0 || y < 0 || (x + 1) * z > dims.width || (y + 1) * z > dims.height))
       out.push(`칸 (${x}, ${y}) 이 그림(${dims.width}×${dims.height}, 칸 ${z}px) 밖입니다`);
     return out;
   }
