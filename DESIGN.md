@@ -409,12 +409,16 @@ MyProject/
 - `trailers.json { list: [{ id, name, style simple|band|frame, bg, bgAlpha, text, accent, skippable, fade, scenes }] }`. 장면: `title`(title · sub) · `char`(1~2명: 그림은 정한 그림 → 초상화 → 스프라이트 첫 칸, 이름 · 소개는 비우면 캐릭터 것) · `copy` · `credit`(lines · date · countdown → D-n), 장면마다 `sec`.
 - 이벤트 명령 `trailer { id, nowait }`. 영상이 아니라 UI 카메라 위에 실시간으로 그림(화면을 누르면 다음 장면).
 
-### 5.9 노드 합성기 (확장 `compose` · `editors/compose.js` · `compose.json`)
-- 숫자 칸(식도 넣을 수 있는 글 칸): 숫자만 들어 있으면 마우스를 올리고 휠로 ±1 (Shift ±10 · Alt ±0.1) — 다른 편집기의 숫자 칸과 같은 손맛. 식이 들어 있으면 휠은 건드리지 않음.
-- 노드를 이어 배경 타일 · 오브젝트 스프라이트를 만드는 그림 합성 도구. 그래프 `{ w, h, out, frames, fps, cols, nodes[{id,type,x,y,p}], links[{from,to,port}] }`, 노드마다 출력은 w×h 캔버스. 계산은 편집기에서만, 게임에는 PNG 만.
-- 노드: 입력(그림 · 직접 그리기 · 단색 · 그라데이션 · 노이즈 · 도형 · 무늬 · 시트 칸 · 글자 · 파티클 · 이펙트) / 변형(이동 · 회전 · 크기 · 반복 · 뒤집기 · 픽셀화 · 대칭 · 물결 · 밀어내기) / 색(색조 · 채도 · 밝기 · 팔레트 · 색 바꾸기 · 반전 · 외곽선 · 그림자 · 투명도) / 합성(겹치기 · 마스크) / 효과(흐림 · 빛 번짐 · 넓히기/깎기 · 입체감) / 출력.
-- 숫자 칸에 식(`t` 0~1 · `frame` · `frames` · `pi` · sin/cos/abs/floor/min/max/rand — 허용한 이름만) → 프레임마다 계산(`evaluateAll`), 여러 프레임이면 시트(`toSheet`) · APNG.
-- 연동: 결과를 오브젝트 그림 · 아이템 그림 · 사용자 테마 타일셋 칸 · 이펙트 알갱이 · 화면 필터 층에 바로 넣기, 픽셀 편집기 "🧩 노드 합성기에서 편집"(`PDM.compose.fromImage`). `PDM.compose = { TYPES, evaluate, render, … }`.
+### 5.9 노드 합성기 (확장 `compose` · 계산 `composecore.js` · 화면 `editors/compose.js` · `compose.json`)
+- 13차부터 계산은 캔버스 없는 순수 엔진 `PDMComposeCore`(`js/composecore.js`, 브라우저 · Node 공용). 그림 버퍼 `{ w, h, d: RGBA (곱하지 않은 알파) }`. 화면 쪽은 파일 그림 · 글자 · 이펙트 굽기만 `host` 로 넘김. 자세한 것: `docs/NODE-COMPOSITOR-13.md`.
+- 데이터(12차와 같은 구조 + 덧붙임): `compose.json { list: [그래프], snippets: [{id,name,nodes,links}], written: {경로: 그래프 id} }`, 그래프 `{ id, name, w, h, frames, fps, cols, out, fmt: 2, nodes[{id,type,x,y,p}], links[{from,to,port}] }`. `port` 는 입력 칸 키 또는 값 칸 `p:<값 키>`. 예전 그래프는 `migrateGraph`(store 열 때)로 `port` 없는 연결에 `a`. 모르는 노드 · 값 · 연결은 지우지 않고 그대로 저장.
+- 칸 종류: 그림 · 마스크(알파 × 밝기, 그림과 서로 이어짐) · 숫자 · 색. 숫자 · 색 노드는 다른 노드의 숫자 · 색 값 칸에 이음. 종류가 다르면 잇지 않고 이유를 알림 · 순환은 잇기 전에 막음.
+- 엔진: `analyze`(실행 순서 · 순환 · 종류 오류 · 빠진 입력 · 모르는 노드 · 시간 노드) → `evaluate`(필요한 노드만 · 노드별 오류 격리 · 실패한 노드 아래는 "건너뜀" · 30ms 마다 화면에 양보 · 멈춤). 캐시 열쇠 = 종류 · 판 · 크기 · (시간 노드만) 프레임 · 변형 번호 · 값 · 입력 열쇠 · 그림 파일 세대 → 바뀐 노드와 그 아래만 다시. 바이트 한도 LRU.
+- 노드 62개(입력 · 파티클 · 도형(SDF) · 무늬 · 변형 · 색 · 마스크 · 외곽 · 빛 · 합성 · 효과 · 값 · 시간 · 출력). 겹치기 모드는 W3C 합성 식(normal · add · subtract · multiply · screen · overlay · darken · lighten · difference · hardlight · softlight · erase). 크기 바꾸기 · 회전은 가장 가까운 칸.
+- 숫자 칸 식: `t` 0~1 · `frame` · `frames` · `pi` · sin/cos/abs/floor/min/max/rand — 허용한 이름만 (임의 코드 실행 없음). 숫자만 들어 있으면 휠로 ±1 (Shift ±10 · Alt ±0.1).
+- 예제 그래프 8개(던전 바닥 타일 · 별빛 배경 · 불꽃 · 마법 포털 · 발사체/검격 · 랜덤 오브젝트 변형 · 타일형 환경 오브젝트 · 스프라이트 시트).
+- 저장: 프로젝트 `assets/**.png` 만 (`checkOutPath`). PNG · 시트 · PNG 시퀀스(`<이름>_frames/`) · APNG(`_anim.png`) · 변형 시트(`_variants.png`). 이 그래프가 만든 적 없는 파일이면 쓰는 곳과 함께 덮어쓰기를 물음 (`written`).
+- 연동: 결과를 오브젝트 그림 · 아이템 그림 · 사용자 테마 타일셋 칸 · 이펙트 알갱이 · 화면 필터 층에 바로 넣기, 픽셀 편집기 "🧩 노드 합성기에서 편집"(`PDM.compose.fromImage`). `PDM.compose = { TYPES, core, host, evaluate, evaluateAll, toSheet, render, forEffect, forFilter, fromImage }` (예전 API 그대로 — 결과는 캔버스).
 
 ### 5.10 모션 랩 · 모션 코어 (확장 `motion` · `editors/motion.js` · 공용 `motioncore.js` · `motion.json`)
 CSS 를 쓰던 곳(화면 필터의 코드 층 · 글자 연출)의 굽는 부품을 하나로 모으고, 그 위에 "움직이는 그림을 만들어 여러 곳에 보내는" 편집 화면을 둠. 게임 안에서 코드가 도는 것이 아니라 편집기에서 구운 그림(격자 시트 PNG)이 들어감.

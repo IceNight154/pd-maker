@@ -86,6 +86,8 @@ PDM.store = (function () {
     // 조합 타일: 예전 이름 combos → list (런타임은 둘 다 읽음)
     if (data.tilecombos && Array.isArray(data.tilecombos.combos) && !Array.isArray(data.tilecombos.list)) { data.tilecombos.list = data.tilecombos.combos; delete data.tilecombos.combos; migrated('tilecombos'); }
     if (data.tilecombos) { data.tilecombos.list = data.tilecombos.list || []; data.tilecombos.legacy = data.tilecombos.legacy || []; }
+    // 13차: 노드 합성기 그래프 — 판이 바뀐 노드 이름 · 빠진 칸만 고침 (모르는 노드 · 값은 그대로)
+    if (data.compose && Array.isArray(data.compose.list) && window.PDMComposeCore) { let ch = false; for (const g of data.compose.list) if (g && window.PDMComposeCore.migrateGraph(g)) ch = true; if (ch) migrated('compose'); }
     // 마음의 보석 → 마음의 결정 (예전 heart.json / terms.json)
     if (data.heart && PDM.Heart && PDM.Heart.migrate(data.heart)) { migrated('heart'); problems.push('마음의 보석을 "마음의 결정"으로 바꿨습니다 (저장하면 적용)'); }
     if (data.terms && data.terms.terms) {

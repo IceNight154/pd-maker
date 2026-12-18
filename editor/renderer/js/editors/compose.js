@@ -1,262 +1,58 @@
 // ================================================================
-//  노드 합성기 (확장 기능 "compose") — 노드를 이어서 배경 · 오브젝트 스프라이트를 만드는 그림 합성 도구
-//    데이터: compose.json { list: [ { id, name, w, h, out(저장 경로), nodes: [ { id, type, x, y, p: {…} } ], links: [ { from, to, port } ] } ] }
-//    노드마다 출력은 그림 한 장 (w×h 캔버스). links: from 노드의 출력 → to 노드의 입력 칸(port: a | b)
-//    "출력" 노드에 이어진 그림이 결과 — PNG 로 저장 (assets/compose/<id>.png 또는 정한 경로) → 스프라이트 · 타일셋 · 일러스트 고르기에서 씀
-//    계산은 편집기에서만 (게임에는 결과 PNG 만 들어감)
-//    PDM.compose = { TYPES, evaluate(graph) → Promise<canvas>, render(graph, nodeId) }
+//  노드 합성기 (확장 기능 "compose") — 노드를 이어서 배경 · 타일 · 오브젝트 · 아이템 · 이펙트 그림을 만드는 픽셀 아트 도구
+//    계산은 composecore.js (PDMComposeCore — 캔버스 없이 그림 버퍼로 · Node 시험과 같은 코드). 이 파일은 화면 · 저장 · 다른 편집기 연동
+//    데이터: compose.json { list: [그래프], snippets: [{ id, name, nodes, links }], written: { 경로: 그래프 id } }
+//      그래프 { id, name, w, h, frames, fps, cols, out, fmt, nodes: [{ id, type, x, y, p }], links: [{ from, to, port }] } — 12차까지와 같은 구조
+//    화면: 왼쪽 = 노드 목록(찾기 · 즐겨찾기 · 분류) · 예제 · 조각 / 가운데 = 그래프 / 오른쪽 = 미리보기 · 고른 노드 값 · 저장 · 내보내기
+//    결과는 프로젝트 assets/ 아래 PNG (한 장 · 시트 · PNG 시퀀스 · APNG · 변형 시트) — 게임 원본 그림은 덮어쓰지 않음
+//    PDM.compose = { TYPES, core, evaluate(graph, cache, frame) → Promise<canvas>, evaluateAll, toSheet, render, forEffect, forFilter, fromImage }
 // ================================================================
 (function () {
   const { h, store } = PDM;
+  const C = window.PDMComposeCore;
   const K = 'compose';
-  const list = () => (store.get(K) || {}).list || [];
+  const data = () => store.get(K) || {};
+  const list = () => data().list || [];
+  const TYPES = C.TYPES;
 
-  // ---------------------------------------------------------------- 그림 도우미
-  const mk = (w, hh) => { const c = document.createElement('canvas'); c.width = w; c.height = hh; return c; };
+  // ---------------------------------------------------------------- 캔버스 ↔ 그림 버퍼
+  const mk = (w, hh) => { const c = document.createElement('canvas'); c.width = Math.max(1, w); c.height = Math.max(1, hh); return c; };
   const cx = c => { const g = c.getContext('2d', { willReadFrequently: true }); g.imageSmoothingEnabled = false; return g; };
-  const rgb = s => { const m = /^#?([0-9a-f]{6})$/i.exec(String(s || '')); const n = m ? parseInt(m[1], 16) : 0; return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
+  const toCanvas = b => { const c = mk(b.w, b.h); const id = new ImageData(new Uint8ClampedArray(b.d), b.w, b.h); cx(c).putImageData(id, 0, 0); return c; };
+  const fromCanvas = c => { const d = cx(c).getImageData(0, 0, c.width, c.height); return { w: c.width, h: c.height, d: new Uint8ClampedArray(d.data) }; };
   const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
-  /** 씨앗으로 정해지는 난수 0~1 */
-  const hash = (x, y, s) => { let n = (x * 374761393 + y * 668265263 + s * 2147483647) | 0; n = (n ^ (n >>> 13)) * 1274126177 | 0; return ((n ^ (n >>> 16)) >>> 0) / 4294967295; };
-  /** 칸마다 계산해서 채움: fn(x, y, 원래 [r,g,b,a]) → [r,g,b,a] */
-  function perPixel(src, w, hh, fn) {
-    const out = mk(w, hh), g = cx(out);
-    const img = src ? cx(src).getImageData(0, 0, w, hh) : g.createImageData(w, hh), d = img.data, px = [0, 0, 0, 0];
-    for (let y = 0, i = 0; y < hh; y++) for (let x = 0; x < w; x++, i += 4) {
-      px[0] = d[i]; px[1] = d[i + 1]; px[2] = d[i + 2]; px[3] = d[i + 3];
-      const r = fn(x, y, px); d[i] = r[0]; d[i + 1] = r[1]; d[i + 2] = r[2]; d[i + 3] = r[3];
-    }
-    g.putImageData(img, 0, 0); return out;
-  }
-  const hsv2rgb = (hh, s, v) => { const f = n => { const k = (n + hh / 60) % 6; return v - v * s * Math.max(0, Math.min(k, 4 - k, 1)); }; return [f(5) * 255, f(3) * 255, f(1) * 255]; };
-  const rgb2hsv = (r, g, b) => { r /= 255; g /= 255; b /= 255; const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn; let hh = 0;
-    if (d) hh = mx === r ? ((g - b) / d + 6) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; return [hh * 60, mx ? d / mx : 0, mx]; };
-  const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-  const mixc = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 
-  // ---------------------------------------------------------------- 노드 종류
-  //  ins: 입력 칸 이름들 · params: [키, 라벨, 종류(num|color|select|bool|image|text), 기본값, 옵션] · run(c, 입력 캔버스들, 값) → 캔버스
-  // 숫자 칸에는 숫자 대신 식을 쓸 수 있음 (애니메이션): t = 0~1 (한 바퀴) · frame · frames · pi · sin cos abs floor min max · rand(n)
-  const CUR = { t: 0, frame: 0, frames: 1 }, exprs = {};
-  function expr(src) {
-    if (exprs[src] !== undefined) return exprs[src];
-    let f = null;
-    if (/^[\w\s+\-*/%().,<>=?:!&|]+$/.test(src) && (src.match(/[A-Za-z_]\w*/g) || []).every(w => ['t', 'frame', 'frames', 'pi', 'sin', 'cos', 'abs', 'floor', 'min', 'max', 'rand'].includes(w))) {
-      try { f = new Function('t', 'frame', 'frames', 'pi', 'sin', 'cos', 'abs', 'floor', 'min', 'max', 'rand', '"use strict"; return (' + src + ');'); f(0, 0, 1, Math.PI, Math.sin, Math.cos, Math.abs, Math.floor, Math.min, Math.max, () => 0); } catch (_) { f = null; }
-    }
-    return (exprs[src] = f);
-  }
-  const N = (v, d) => {
-    if (typeof v === 'number') return isFinite(v) ? v : d;
-    const str = String(v ?? '').trim(); if (str === '') return d;
-    if (/^-?\d*\.?\d+$/.test(str)) return parseFloat(str);
-    const f = expr(str); if (!f) return d;
-    try { const r = +f(CUR.t, CUR.frame, CUR.frames, Math.PI, Math.sin, Math.cos, Math.abs, Math.floor, Math.min, Math.max, n => hash(n | 0, CUR.frame, 7)); return isFinite(r) ? r : d; } catch (_) { return d; }
+  // ---------------------------------------------------------------- 호스트 (파일 그림 · 글자 · 이펙트 · 팔레트)
+  let epoch = 0;   // 그림 파일이 바뀌면 올라감 → 파일을 읽는 노드의 캐시 열쇠가 바뀜
+  if (PDM.assets && !PDM.assets._composeWrapped) { const inv = PDM.assets.invalidate, clr = PDM.assets.clear; PDM.assets.invalidate = r => { epoch++; return inv(r); }; PDM.assets.clear = () => { epoch++; return clr(); }; PDM.assets._composeWrapped = true; }
+  const host = {
+    epoch: () => epoch,
+    palette: () => PDM.PALETTE || null,
+    async loadImage(path) { let im = null; try { im = await PDM.assets.load(path); } catch (_) { im = null; } if (!im || !im.width) return null; const c = mk(im.width, im.height); cx(c).drawImage(im, 0, 0); return fromCanvas(c); },
+    text(c, p, N) { const o = mk(c.w, c.h), g = cx(o); g.font = `${p.bold === true || p.bold === 'true' ? 'bold ' : ''}${Math.max(4, N(p.size, 10))}px ${p.font || 'monospace'}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = p.color || '#fff';
+      g.fillText(String(p.text ?? ''), c.w * N(p.x, 50) / 100, c.h * N(p.y, 50) / 100); return fromCanvas(o); },
+    async effect(c, p, N) { if (!PDM.effects || !PDM.effects.bake) return null; const fx = ((store.get('effects') || {}).list || []).find(x => x.id === p.fx); if (!fx) return null;
+      const fr = await PDM.effects.bake(fx, { w: c.w, h: c.h, frames: c.frames, fps: c.fps, x: N(p.x, 50), y: N(p.y, 60), scale: N(p.scale, 1), warm: N(p.warm, 0), loop: p.loop === true || p.loop === 'true', seed: N(p.seed, 1) | 0 });
+      return fr[c.frame] ? fromCanvas(fr[c.frame]) : null; },
   };
-  PDM.composeExprOk = v => typeof v === 'number' || /^-?\d*\.?\d+$/.test(String(v).trim()) || !!expr(String(v).trim());
-  const TYPES = {
-    // ---- 입력
-    image: { cat: '입력', name: '그림 파일', ins: [], params: [['file', '그림 (프로젝트 · game:경로)', 'image', ''], ['fit', '맞추기', 'select', 'tile', { tile: '원래 크기로 반복 (타일)', stretch: '크기에 맞게 늘림', center: '가운데에 한 번', topleft: '왼쪽 위에 한 번' }],
-      ['sx', '잘라 올 곳 x', 'num', 0], ['sy', '잘라 올 곳 y', 'num', 0], ['sw', '잘라 올 가로 (0 = 전체)', 'num', 0], ['sh', '잘라 올 세로 (0 = 전체)', 'num', 0]],
-      async run(c, ins, p) {
-        const o = mk(c.w, c.h), g = cx(o); let im = null;
-        try { im = p.file ? await PDM.assets.load(p.file) : null; } catch (_) { im = null; }
-        if (!im || !im.width) return o;
-        const sw = N(p.sw, 0) > 0 ? N(p.sw, 0) : im.width - N(p.sx, 0), sh = N(p.sh, 0) > 0 ? N(p.sh, 0) : im.height - N(p.sy, 0), sx = N(p.sx, 0), sy = N(p.sy, 0);
-        if (sw <= 0 || sh <= 0) return o;
-        if (p.fit === 'stretch') g.drawImage(im, sx, sy, sw, sh, 0, 0, c.w, c.h);
-        else if (p.fit === 'center') g.drawImage(im, sx, sy, sw, sh, Math.round((c.w - sw) / 2), Math.round((c.h - sh) / 2), sw, sh);
-        else if (p.fit === 'topleft') g.drawImage(im, sx, sy, sw, sh, 0, 0, sw, sh);
-        else for (let y = 0; y < c.h; y += sh) for (let x = 0; x < c.w; x += sw) g.drawImage(im, sx, sy, sw, sh, x, y, sw, sh);
-        return o; } },
-    paint: { cat: '입력', name: '직접 그리기', ins: [], params: [['file', '그린 그림 (아래 "그리기"로 만듦)', 'paint', '']],
-      async run(c, ins, p) { const o = mk(c.w, c.h); try { const im = p.file ? await PDM.assets.load(p.file) : null; if (im && im.width) cx(o).drawImage(im, 0, 0); } catch (_) { /* 아직 안 그림 */ } return o; } },
-    color: { cat: '입력', name: '단색', ins: [], params: [['color', '색', 'color', '#4b3f73'], ['alpha', '불투명도 (0~100)', 'num', 100]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); g.globalAlpha = clamp(N(p.alpha, 100) / 100, 0, 1); g.fillStyle = p.color || '#000'; g.fillRect(0, 0, c.w, c.h); return o; } },
-    gradient: { cat: '입력', name: '그라데이션', ins: [], params: [['kind', '모양', 'select', 'linear', { linear: '직선', radial: '원형' }], ['c1', '색 1', 'color', '#231b3b'], ['c2', '색 2', 'color', '#a58bff'], ['angle', '각도 (직선 · 90 = 위→아래)', 'num', 90],
-      ['steps', '단계 수 (0 = 부드럽게 · 픽셀 느낌은 4~8)', 'num', 6], ['dither', '경계에 디더링', 'bool', false]],
-      run(c, ins, p) { const a = rgb(p.c1), b = rgb(p.c2), an = N(p.angle, 90) * Math.PI / 180, dx = Math.cos(an), dy = Math.sin(an), steps = Math.max(0, Math.round(N(p.steps, 0)));
-        const ext = Math.abs(dx) * c.w + Math.abs(dy) * c.h || 1;
-        return perPixel(null, c.w, c.h, (x, y) => {
-          let t = p.kind === 'radial' ? Math.hypot((x + .5) / c.w - .5, (y + .5) / c.h - .5) * 2 : (((x + .5) - c.w / 2) * dx + ((y + .5) - c.h / 2) * dy) / ext + .5;
-          t = clamp(t, 0, 1);
-          if (steps > 1) { let u = t * (steps - 1); if (p.dither) u += (BAYER[(x & 3) + (y & 3) * 4] / 16 - .5) * .9; t = clamp(Math.round(u), 0, steps - 1) / (steps - 1); }
-          const m = mixc(a, b, t); return [m[0], m[1], m[2], 255]; }); } },
-    noise: { cat: '입력', name: '노이즈', ins: [], params: [['scale', '덩어리 크기 (px)', 'num', 8], ['octaves', '겹 수 (1~5)', 'num', 3], ['seed', '씨앗', 'num', 1], ['contrast', '대비 (%)', 'num', 100], ['tile', '이어 붙여도 끊기지 않게', 'bool', true]],
-      run(c, ins, p) { const sc = Math.max(1, N(p.scale, 8)), oc = clamp(Math.round(N(p.octaves, 3)), 1, 5), seed = N(p.seed, 1) | 0, ct = N(p.contrast, 100) / 100;
-        const val = (x, y, s, o) => { const gx = Math.floor(x / s), gy = Math.floor(y / s), fx = x / s - gx, fy = y / s - gy, wx = Math.max(1, Math.round(c.w / s)), wy = Math.max(1, Math.round(c.h / s));
-          const m = (a, b) => p.tile ? ((a % b) + b) % b : a, hv = (a, b) => hash(m(a, wx), m(b, wy), seed + o * 97);
-          const u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
-          return (hv(gx, gy) * (1 - u) + hv(gx + 1, gy) * u) * (1 - v) + (hv(gx, gy + 1) * (1 - u) + hv(gx + 1, gy + 1) * u) * v; };
-        return perPixel(null, c.w, c.h, (x, y) => { let t = 0, amp = 1, sum = 0, s = sc; for (let o = 0; o < oc; o++) { t += val(x, y, Math.max(1, s), o) * amp; sum += amp; amp *= .5; s /= 2; }
-          const g2 = clamp(((t / sum) - .5) * ct + .5, 0, 1) * 255; return [g2, g2, g2, 255]; }); } },
-    shape: { cat: '입력', name: '도형', ins: [], params: [['kind', '모양', 'select', 'ellipse', { rect: '사각형', ellipse: '원 · 타원', diamond: '마름모' }], ['color', '색', 'color', '#ffffff'], ['w', '가로 (%)', 'num', 60], ['h', '세로 (%)', 'num', 60], ['x', '가운데 x (%)', 'num', 50], ['y', '가운데 y (%)', 'num', 50]],
-      run(c, ins, p) { const col = rgb(p.color), rw = c.w * N(p.w, 60) / 200, rh = c.h * N(p.h, 60) / 200, ox = c.w * N(p.x, 50) / 100, oy = c.h * N(p.y, 50) / 100;
-        return perPixel(null, c.w, c.h, (x, y) => { const u = (x + .5 - ox) / (rw || 1), v = (y + .5 - oy) / (rh || 1);
-          const inside = p.kind === 'rect' ? Math.abs(u) <= 1 && Math.abs(v) <= 1 : p.kind === 'diamond' ? Math.abs(u) + Math.abs(v) <= 1 : u * u + v * v <= 1;
-          return inside ? [col[0], col[1], col[2], 255] : [0, 0, 0, 0]; }); } },
-    bricks: { cat: '입력', name: '무늬 (벽돌 · 격자 · 줄)', ins: [], params: [['kind', '무늬', 'select', 'bricks', { bricks: '벽돌', grid: '격자 (타일)', checker: '체크', stripes: '가로줄', planks: '널빤지 (세로줄)' }], ['bw', '칸 가로 (px)', 'num', 8], ['bh', '칸 세로 (px)', 'num', 4],
-      ['c1', '칸 색', 'color', '#7a7a7a'], ['c2', '줄눈 · 둘째 색', 'color', '#231b3b'], ['vary', '칸마다 밝기 차이 (%)', 'num', 12], ['seed', '씨앗', 'num', 1]],
-      run(c, ins, p) { const bw = Math.max(1, N(p.bw, 8) | 0), bh = Math.max(1, N(p.bh, 4) | 0), a = rgb(p.c1), b = rgb(p.c2), vr = N(p.vary, 12) / 100, seed = N(p.seed, 1) | 0;
-        return perPixel(null, c.w, c.h, (x, y) => { const row = Math.floor(y / bh), off = p.kind === 'bricks' && row % 2 ? Math.floor(bw / 2) : 0, col = Math.floor((x + off) / bw), lx = (x + off) % bw, ly = y % bh;
-          let edge = false, pick = a;
-          if (p.kind === 'checker') pick = (col + row) % 2 ? b : a; else if (p.kind === 'stripes') edge = ly === 0; else if (p.kind === 'planks') edge = lx === 0; else edge = lx === 0 || ly === 0;
-          if (edge) return [b[0], b[1], b[2], 255];
-          const k = 1 + (hash(col, row, seed) - .5) * 2 * vr; return [clamp(pick[0] * k, 0, 255), clamp(pick[1] * k, 0, 255), clamp(pick[2] * k, 0, 255), 255]; }); } },
-    // ---- 변형
-    transform: { cat: '변형', name: '이동 · 회전 · 크기', ins: ['a'], params: [['dx', '이동 x (px)', 'num', 0], ['dy', '이동 y (px)', 'num', 0], ['scale', '크기 (%)', 'num', 100], ['rot', '회전 (도)', 'num', 0], ['wrap', '넘친 부분을 반대쪽에 이어 그림', 'bool', false]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); if (!ins.a) return o;
-        const draw = (ox, oy) => { g.save(); g.translate(c.w / 2 + N(p.dx, 0) + ox, c.h / 2 + N(p.dy, 0) + oy); g.rotate(N(p.rot, 0) * Math.PI / 180); const s = N(p.scale, 100) / 100; g.scale(s, s); g.drawImage(ins.a, -c.w / 2, -c.h / 2); g.restore(); };
-        if (p.wrap) for (const ox of [-c.w, 0, c.w]) for (const oy of [-c.h, 0, c.h]) draw(ox, oy); else draw(0, 0);
-        return o; } },
-    tile: { cat: '변형', name: '줄여서 반복', ins: ['a'], params: [['nx', '가로로 몇 번', 'num', 2], ['ny', '세로로 몇 번', 'num', 2]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); if (!ins.a) return o; const nx = Math.max(1, N(p.nx, 2) | 0), ny = Math.max(1, N(p.ny, 2) | 0);
-        for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) g.drawImage(ins.a, 0, 0, c.w, c.h, Math.round(i * c.w / nx), Math.round(j * c.h / ny), Math.ceil(c.w / nx), Math.ceil(c.h / ny)); return o; } },
-    flip: { cat: '변형', name: '뒤집기', ins: ['a'], params: [['h', '좌우', 'bool', true], ['v', '상하', 'bool', false]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); if (!ins.a) return o; g.translate(p.h ? c.w : 0, p.v ? c.h : 0); g.scale(p.h ? -1 : 1, p.v ? -1 : 1); g.drawImage(ins.a, 0, 0); return o; } },
-    pixelate: { cat: '변형', name: '픽셀화', ins: ['a'], params: [['size', '덩어리 크기 (px)', 'num', 2]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); if (!ins.a) return o; const s = Math.max(1, N(p.size, 2) | 0), t = mk(Math.max(1, Math.ceil(c.w / s)), Math.max(1, Math.ceil(c.h / s)));
-        cx(t).drawImage(ins.a, 0, 0, t.width, t.height); g.drawImage(t, 0, 0, t.width, t.height, 0, 0, t.width * s, t.height * s); return o; } },
-    // ---- 색
-    hsb: { cat: '색', name: '색조 · 채도 · 밝기', ins: ['a'], params: [['hue', '색조 (도)', 'num', 0], ['sat', '채도 (%)', 'num', 100], ['bri', '밝기 (%)', 'num', 100], ['con', '대비 (%)', 'num', 100]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const hu = N(p.hue, 0), sa = N(p.sat, 100) / 100, br = N(p.bri, 100) / 100, co = N(p.con, 100) / 100;
-        return perPixel(ins.a, c.w, c.h, (x, y, q) => { if (!q[3]) return q; const v = rgb2hsv(q[0], q[1], q[2]), r = hsv2rgb((v[0] + hu + 360) % 360, clamp(v[1] * sa, 0, 1), clamp(v[2] * br, 0, 1));
-          return [clamp((r[0] - 128) * co + 128, 0, 255), clamp((r[1] - 128) * co + 128, 0, 255), clamp((r[2] - 128) * co + 128, 0, 255), q[3]]; }); } },
-    colormap: { cat: '색', name: '밝기에 색 입히기', ins: ['a'], params: [['c1', '어두운 곳', 'color', '#231b3b'], ['c2', '중간', 'color', '#6a45d6'], ['c3', '밝은 곳', 'color', '#dcd5ef'], ['steps', '단계 수 (0 = 부드럽게)', 'num', 5], ['dither', '디더링', 'bool', false]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const a = rgb(p.c1), b = rgb(p.c2), d = rgb(p.c3), steps = Math.max(0, Math.round(N(p.steps, 0)));
-        return perPixel(ins.a, c.w, c.h, (x, y, q) => { let t = (q[0] * .299 + q[1] * .587 + q[2] * .114) / 255;
-          if (steps > 1) { let u = t * (steps - 1); if (p.dither) u += (BAYER[(x & 3) + (y & 3) * 4] / 16 - .5) * .9; t = clamp(Math.round(u), 0, steps - 1) / (steps - 1); }
-          const m = t < .5 ? mixc(a, b, t * 2) : mixc(b, d, (t - .5) * 2); return [m[0], m[1], m[2], q[3]]; }); } },
-    palette: { cat: '색', name: '팔레트로 줄이기', ins: ['a'], params: [['pal', '팔레트', 'select', 'editor', { editor: '편집기 기본 팔레트', levels: '색마다 단계 수로' }], ['levels', '단계 수 (단계 수로 줄일 때)', 'num', 4], ['dither', '디더링', 'bool', true]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const pal = (PDM.PALETTE || []).map(rgb), lv = Math.max(2, N(p.levels, 4) | 0);
-        return perPixel(ins.a, c.w, c.h, (x, y, q) => { if (!q[3]) return q; const dz = p.dither ? (BAYER[(x & 3) + (y & 3) * 4] / 16 - .5) * (p.pal === 'levels' ? 255 / (lv - 1) : 40) : 0;
-          const r = q[0] + dz, g2 = q[1] + dz, b = q[2] + dz;
-          if (p.pal === 'levels') { const f = v => clamp(Math.round(clamp(v, 0, 255) / 255 * (lv - 1)), 0, lv - 1) / (lv - 1) * 255; return [f(r), f(g2), f(b), q[3]]; }
-          let best = pal[0] || [0, 0, 0], bd = Infinity; for (const k of pal) { const d = (k[0] - r) ** 2 + (k[1] - g2) ** 2 + (k[2] - b) ** 2; if (d < bd) { bd = d; best = k; } }
-          return [best[0], best[1], best[2], q[3]]; }); } },
-    replace: { cat: '색', name: '색 바꾸기', ins: ['a'], params: [['from', '이 색을', 'color', '#ffffff'], ['to', '이 색으로', 'color', '#a58bff'], ['tol', '비슷한 정도 (0~255)', 'num', 24]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const f = rgb(p.from), t = rgb(p.to), tol = N(p.tol, 24);
-        return perPixel(ins.a, c.w, c.h, (x, y, q) => q[3] && Math.abs(q[0] - f[0]) <= tol && Math.abs(q[1] - f[1]) <= tol && Math.abs(q[2] - f[2]) <= tol ? [t[0], t[1], t[2], q[3]] : q); } },
-    invert: { cat: '색', name: '반전', ins: ['a'], params: [], run(c, ins) { return ins.a ? perPixel(ins.a, c.w, c.h, (x, y, q) => [255 - q[0], 255 - q[1], 255 - q[2], q[3]]) : mk(c.w, c.h); } },
-    threshold: { cat: '색', name: '밝기로 자르기 (투명)', ins: ['a'], params: [['level', '기준 밝기 (0~255)', 'num', 128], ['keep', '남길 쪽', 'select', 'bright', { bright: '밝은 곳', dark: '어두운 곳' }]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const lv = N(p.level, 128);
-        return perPixel(ins.a, c.w, c.h, (x, y, q) => { const l = q[0] * .299 + q[1] * .587 + q[2] * .114; return (p.keep === 'dark' ? l < lv : l >= lv) ? q : [0, 0, 0, 0]; }); } },
-    outline: { cat: '색', name: '외곽선', ins: ['a'], params: [['color', '색', 'color', '#000000'], ['corner', '대각선 칸도', 'bool', false], ['inside', '안쪽에 그림', 'bool', false]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const src = cx(ins.a).getImageData(0, 0, c.w, c.h).data, col = rgb(p.color);
-        const al = (x, y) => x < 0 || y < 0 || x >= c.w || y >= c.h ? 0 : src[(y * c.w + x) * 4 + 3];
-        const nb = p.corner ? [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, 1], [1, -1], [-1, -1]] : [[1, 0], [-1, 0], [0, 1], [0, -1]];
-        return perPixel(ins.a, c.w, c.h, (x, y, q) => { const solid = q[3] > 0, near = nb.some(([dx, dy]) => (al(x + dx, y + dy) > 0) !== solid);
-          return (p.inside ? solid && near : !solid && near) ? [col[0], col[1], col[2], 255] : q; }); } },
-    shadow: { cat: '색', name: '그림자', ins: ['a'], params: [['dx', 'x 만큼', 'num', 1], ['dy', 'y 만큼', 'num', 1], ['color', '색', 'color', '#000000'], ['alpha', '불투명도 (0~100)', 'num', 60]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); if (!ins.a) return o; const col = rgb(p.color), al = clamp(N(p.alpha, 60) / 100, 0, 1);
-        const sh = perPixel(ins.a, c.w, c.h, (x, y, q) => [col[0], col[1], col[2], q[3] ? Math.round(255 * al) : 0]);
-        g.drawImage(sh, N(p.dx, 1), N(p.dy, 1)); g.drawImage(ins.a, 0, 0); return o; } },
-    // ---- 합성
-    blend: { cat: '합성', name: '겹치기', ins: ['a', 'b'], labels: { a: '아래', b: '위' }, params: [['mode', '방식', 'select', 'source-over', { 'source-over': '보통', lighter: '더하기 (빛)', multiply: '곱하기 (어둡게)', screen: '스크린 (밝게)', overlay: '오버레이' }], ['alpha', '위 그림 불투명도 (0~100)', 'num', 100]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); if (ins.a) g.drawImage(ins.a, 0, 0); if (ins.b) { g.globalAlpha = clamp(N(p.alpha, 100) / 100, 0, 1); g.globalCompositeOperation = p.mode || 'source-over'; g.drawImage(ins.b, 0, 0); } return o; } },
-    mask: { cat: '합성', name: '마스크 (오려 내기)', ins: ['a', 'b'], labels: { a: '그림', b: '마스크' }, params: [['by', '기준', 'select', 'alpha', { alpha: '마스크의 불투명한 곳만 남김', luma: '마스크가 밝을수록 남김' }], ['inv', '반대로', 'bool', false]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); if (!ins.b) return ins.a; const m = cx(ins.b).getImageData(0, 0, c.w, c.h).data;
-        return perPixel(ins.a, c.w, c.h, (x, y, q) => { const i = (y * c.w + x) * 4; let k = p.by === 'luma' ? (m[i] * .299 + m[i + 1] * .587 + m[i + 2] * .114) / 255 * (m[i + 3] / 255) : m[i + 3] / 255; if (p.inv) k = 1 - k; return [q[0], q[1], q[2], Math.round(q[3] * k)]; }); } },
-    // ---- 효과
-    blur: { cat: '효과', name: '흐림', ins: ['a'], params: [['r', '세기 (px)', 'num', 1]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); if (!ins.a) return o; g.imageSmoothingEnabled = true; g.filter = `blur(${Math.max(0, N(p.r, 1))}px)`; g.drawImage(ins.a, 0, 0); g.filter = 'none'; return o; } },
-    glow: { cat: '효과', name: '빛 번짐', ins: ['a'], params: [['r', '번지는 크기 (px)', 'num', 2], ['power', '세기 (%)', 'num', 80]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); if (!ins.a) return o; g.drawImage(ins.a, 0, 0); g.globalCompositeOperation = 'lighter'; g.globalAlpha = clamp(N(p.power, 80) / 100, 0, 1); g.filter = `blur(${Math.max(0, N(p.r, 2))}px)`; g.drawImage(ins.a, 0, 0); g.filter = 'none'; return o; } },
-    sheet: { cat: '입력', name: '시트의 한 칸 (프레임)', ins: [], params: [['file', '스프라이트 시트', 'image', ''], ['fw', '칸 가로 (px)', 'num', 16], ['fh', '칸 세로 (px)', 'num', 16], ['index', '칸 번호 (식 가능 — 예: frame)', 'num', 'frame'], ['fit', '맞추기', 'select', 'center', { center: '가운데', stretch: '크기에 맞게 늘림', topleft: '왼쪽 위' }]],
-      async run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); let im = null; try { im = p.file ? await PDM.assets.load(p.file) : null; } catch (_) { im = null; }
-        if (!im || !im.width) return o; const fw = Math.max(1, N(p.fw, 16) | 0), fh = Math.max(1, N(p.fh, 16) | 0), cols = Math.max(1, Math.floor(im.width / fw)), total = cols * Math.max(1, Math.floor(im.height / fh));
-        const i = ((Math.floor(N(p.index, 0)) % total) + total) % total, sx = (i % cols) * fw, sy = Math.floor(i / cols) * fh;
-        if (p.fit === 'stretch') g.drawImage(im, sx, sy, fw, fh, 0, 0, c.w, c.h); else if (p.fit === 'topleft') g.drawImage(im, sx, sy, fw, fh, 0, 0, fw, fh); else g.drawImage(im, sx, sy, fw, fh, Math.round((c.w - fw) / 2), Math.round((c.h - fh) / 2), fw, fh);
-        return o; } },
-    text: { cat: '입력', name: '글자', ins: [], params: [['text', '글자', 'text', 'ABC'], ['size', '크기 (px)', 'num', 10], ['color', '색', 'color', '#ffffff'], ['x', 'x (%)', 'num', 50], ['y', 'y (%)', 'num', 50], ['bold', '굵게', 'bool', true], ['font', '글꼴', 'select', 'monospace', { monospace: '고정폭', 'sans-serif': '고딕', serif: '명조' }]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); g.font = `${p.bold ? 'bold ' : ''}${Math.max(4, N(p.size, 10))}px ${p.font || 'monospace'}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = p.color || '#fff';
-        g.fillText(String(p.text ?? ''), c.w * N(p.x, 50) / 100, c.h * N(p.y, 50) / 100);
-        return perPixel(o, c.w, c.h, (x, y, q) => q[3] >= 110 ? [q[0], q[1], q[2], 255] : [0, 0, 0, 0]); } },   // 가장자리를 또렷하게 (픽셀 글자)
-    particles: { cat: '입력', name: '파티클 (물방울 · 불꽃 · 연기)', ins: ['a'], labels: { a: '알갱이 그림' }, params: [['count', '개수', 'num', 24], ['x', '나오는 곳 x (%)', 'num', 50], ['y', '나오는 곳 y (%)', 'num', 60], ['spreadX', '나오는 곳 너비 (px)', 'num', 2],
-      ['angle', '방향 (도 · -90 = 위)', 'num', -90], ['spread', '퍼짐 (도)', 'num', 40], ['speed', '빠르기 (px/바퀴)', 'num', 30], ['gravity', '중력 (px/바퀴²)', 'num', 60], ['life', '수명 (바퀴의 비율 0~1)', 'num', 0.8],
-      ['size', '크기 (px)', 'num', 1], ['c1', '처음 색', 'color', '#dcd5ef'], ['c2', '끝 색', 'color', '#6ab2e6'], ['fade', '사라지며 투명해짐', 'bool', true], ['seed', '씨앗', 'num', 1]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o), n = clamp(N(p.count, 24) | 0, 0, 2000), seed = N(p.seed, 1) | 0, a = rgb(p.c1), b = rgb(p.c2), life = clamp(N(p.life, .8), 0.01, 1);
-        const ang0 = N(p.angle, -90) * Math.PI / 180, spr = N(p.spread, 40) * Math.PI / 180, sp = N(p.speed, 30), gr2 = N(p.gravity, 60), sz = Math.max(1, N(p.size, 1) | 0), ox = c.w * N(p.x, 50) / 100, oy = c.h * N(p.y, 60) / 100, sw = N(p.spreadX, 2);
-        for (let i = 0; i < n; i++) {   // 알갱이마다 태어나는 때가 달라 한 바퀴(t 0→1)가 끊김 없이 이어짐
-          const born = hash(i, 1, seed), age = ((c.t - born) % 1 + 1) % 1, k = age / life; if (k > 1) continue;
-          const an = ang0 + (hash(i, 2, seed) - .5) * spr, v = sp * (.6 + hash(i, 3, seed) * .8), tt = age;
-          const x = Math.round(ox + (hash(i, 4, seed) - .5) * sw + Math.cos(an) * v * tt), y = Math.round(oy + Math.sin(an) * v * tt + .5 * gr2 * tt * tt), m = mixc(a, b, k);
-          g.globalAlpha = p.fade ? clamp(1 - k, 0, 1) : 1;
-          if (ins.a) g.drawImage(ins.a, x - (c.w >> 1), y - (c.h >> 1)); else { g.fillStyle = `rgb(${m[0] | 0},${m[1] | 0},${m[2] | 0})`; g.fillRect(x - (sz >> 1), y - (sz >> 1), sz, sz); }
-        }
-        g.globalAlpha = 1; return o; } },
-    scatter: { cat: '변형', name: '여러 개 뿌리기', ins: ['a'], params: [['count', '개수', 'num', 12], ['scale', '크기 (%)', 'num', 30], ['vary', '크기 차이 (%)', 'num', 30], ['rot', '무작위 회전', 'bool', false], ['seed', '씨앗', 'num', 1], ['wrap', '가장자리에서 이어짐 (타일용)', 'bool', true]],
-      run(c, ins, p) { const o = mk(c.w, c.h), g = cx(o); if (!ins.a) return o; const n = clamp(N(p.count, 12) | 0, 0, 500), seed = N(p.seed, 1) | 0, sc = N(p.scale, 30) / 100, vr = N(p.vary, 30) / 100;
-        for (let i = 0; i < n; i++) { const x = hash(i, 11, seed) * c.w, y = hash(i, 12, seed) * c.h, k = Math.max(.02, sc * (1 + (hash(i, 13, seed) - .5) * 2 * vr)), r = p.rot ? Math.floor(hash(i, 14, seed) * 4) * Math.PI / 2 : 0;
-          for (const dx of p.wrap ? [-c.w, 0, c.w] : [0]) for (const dy of p.wrap ? [-c.h, 0, c.h] : [0]) { g.save(); g.translate(Math.round(x + dx), Math.round(y + dy)); g.rotate(r); g.scale(k, k); g.drawImage(ins.a, -c.w / 2, -c.h / 2); g.restore(); } }
-        return o; } },
-    mirror: { cat: '변형', name: '대칭 (거울)', ins: ['a'], params: [['axis', '방향', 'select', 'h', { h: '왼쪽을 오른쪽에 비춤', v: '위를 아래에 비춤', both: '네 귀퉁이 대칭' }]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const src = cx(ins.a).getImageData(0, 0, c.w, c.h).data;
-        return perPixel(null, c.w, c.h, (x, y) => { const sx = p.axis !== 'v' && x >= c.w / 2 ? c.w - 1 - x : x, sy = p.axis !== 'h' && y >= c.h / 2 ? c.h - 1 - y : y, i = (sy * c.w + sx) * 4; return [src[i], src[i + 1], src[i + 2], src[i + 3]]; }); } },
-    wave: { cat: '효과', name: '물결 (일렁임)', ins: ['a'], params: [['amp', '세기 (px)', 'num', 2], ['len', '물결 길이 (px)', 'num', 12], ['phase', '위상 (0~1 · 식 가능: t)', 'num', 't'], ['dir', '방향', 'select', 'x', { x: '가로로 밀림', y: '세로로 밀림' }], ['wrap', '가장자리에서 이어짐', 'bool', true]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const src = cx(ins.a).getImageData(0, 0, c.w, c.h).data, amp = N(p.amp, 2), len = Math.max(1, N(p.len, 12)), ph = N(p.phase, 0) * Math.PI * 2;
-        return perPixel(null, c.w, c.h, (x, y) => { let sx = x, sy = y; if (p.dir === 'y') sy = y + Math.round(Math.sin(x / len * Math.PI * 2 + ph) * amp); else sx = x + Math.round(Math.sin(y / len * Math.PI * 2 + ph) * amp);
-          if (p.wrap) { sx = ((sx % c.w) + c.w) % c.w; sy = ((sy % c.h) + c.h) % c.h; } else if (sx < 0 || sy < 0 || sx >= c.w || sy >= c.h) return [0, 0, 0, 0];
-          const i = (sy * c.w + sx) * 4; return [src[i], src[i + 1], src[i + 2], src[i + 3]]; }); } },
-    displace: { cat: '효과', name: '밀어내기 (다른 그림의 밝기로)', ins: ['a', 'b'], labels: { a: '그림', b: '밝기' }, params: [['dx', 'x 세기 (px)', 'num', 3], ['dy', 'y 세기 (px)', 'num', 3], ['wrap', '가장자리에서 이어짐', 'bool', true]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); if (!ins.b) return ins.a; const src = cx(ins.a).getImageData(0, 0, c.w, c.h).data, m = cx(ins.b).getImageData(0, 0, c.w, c.h).data, kx = N(p.dx, 3), ky = N(p.dy, 3);
-        return perPixel(null, c.w, c.h, (x, y) => { const j = (y * c.w + x) * 4, l = (m[j] * .299 + m[j + 1] * .587 + m[j + 2] * .114) / 255 - .5; let sx = x + Math.round(l * 2 * kx), sy = y + Math.round(l * 2 * ky);
-          if (p.wrap) { sx = ((sx % c.w) + c.w) % c.w; sy = ((sy % c.h) + c.h) % c.h; } else if (sx < 0 || sy < 0 || sx >= c.w || sy >= c.h) return [0, 0, 0, 0];
-          const i = (sy * c.w + sx) * 4; return [src[i], src[i + 1], src[i + 2], src[i + 3]]; }); } },
-    grow: { cat: '효과', name: '넓히기 · 깎기', ins: ['a'], params: [['n', '칸 수 (음수 = 깎기)', 'num', 1]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); let cur = ins.a; const n = clamp(Math.round(N(p.n, 1)), -8, 8);
-        for (let k = 0; k < Math.abs(n); k++) { const src = cx(cur).getImageData(0, 0, c.w, c.h).data, at = (x, y) => x < 0 || y < 0 || x >= c.w || y >= c.h ? -1 : (y * c.w + x) * 4;
-          cur = perPixel(cur, c.w, c.h, (x, y, q) => { const nb = [at(x + 1, y), at(x - 1, y), at(x, y + 1), at(x, y - 1)];
-            if (n > 0) { if (q[3]) return q; const i = nb.find(j => j >= 0 && src[j + 3]); return i === undefined ? q : [src[i], src[i + 1], src[i + 2], src[i + 3]]; }
-            return q[3] && nb.some(j => j < 0 || !src[j + 3]) ? [0, 0, 0, 0] : q; }); }
-        return cur; } },
-    bevel: { cat: '효과', name: '입체감 (밝은 쪽 · 어두운 쪽)', ins: ['a'], params: [['light', '밝게 (%)', 'num', 35], ['dark', '어둡게 (%)', 'num', 35], ['from', '빛 방향', 'select', 'tl', { tl: '왼쪽 위', tr: '오른쪽 위', t: '위' }]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const src = cx(ins.a).getImageData(0, 0, c.w, c.h).data, al = (x, y) => x < 0 || y < 0 || x >= c.w || y >= c.h ? 0 : src[(y * c.w + x) * 4 + 3];
-        const lx = p.from === 'tr' ? 1 : p.from === 't' ? 0 : -1, li = N(p.light, 35) / 100, dk = N(p.dark, 35) / 100;
-        return perPixel(ins.a, c.w, c.h, (x, y, q) => { if (!q[3]) return q; const lit = !al(x + lx, y - 1) || (lx && !al(x + lx, y)), shade = !al(x - lx, y + 1) || (lx && !al(x - lx, y));
-          const k = lit ? 1 + li : shade ? 1 - dk : 1; return [clamp(q[0] * k, 0, 255), clamp(q[1] * k, 0, 255), clamp(q[2] * k, 0, 255), q[3]]; }); } },
-    fade: { cat: '색', name: '투명도 (전체 · 한쪽으로 옅어짐)', ins: ['a'], params: [['alpha', '불투명도 (0~100 · 식 가능)', 'num', 100], ['dir', '옅어지는 방향', 'select', 'none', { none: '없음 (전체 같게)', down: '아래로 갈수록', up: '위로 갈수록', out: '가장자리로 갈수록' }]],
-      run(c, ins, p) { if (!ins.a) return mk(c.w, c.h); const al = clamp(N(p.alpha, 100) / 100, 0, 1);
-        return perPixel(ins.a, c.w, c.h, (x, y, q) => { let k = al; if (p.dir === 'down') k *= 1 - y / Math.max(1, c.h - 1); else if (p.dir === 'up') k *= y / Math.max(1, c.h - 1); else if (p.dir === 'out') k *= clamp(1 - Math.hypot((x + .5) / c.w - .5, (y + .5) / c.h - .5) * 2, 0, 1);
-          return [q[0], q[1], q[2], Math.round(q[3] * k)]; }); } },
-    // ---- 출력
-    effect: { cat: '입력', name: '이펙트 (파티클)', ins: [], params: [['fx', '이펙트 ("이펙트 · 파티클"에서 만든 것)', 'effect', ''], ['x', '중심 x (%)', 'num', 50], ['y', '중심 y (%)', 'num', 60], ['scale', '배율', 'num', 1],
-      ['warm', '미리 돌려 두기 (초)', 'num', 0], ['loop', '계속 뿜기 (맵에 놓았을 때처럼)', 'bool', true], ['seed', '씨앗', 'num', 1]],
-      async run(c, ins, p) { const o = mk(c.w, c.h); if (!PDM.effects || !PDM.effects.bake) return o;
-        const fx = ((store.get('effects') || {}).list || []).find(x => x.id === p.fx); if (!fx) return o;
-        const fr = await PDM.effects.bake(fx, { w: c.w, h: c.h, frames: c.frames, fps: c.fps, x: N(p.x, 50), y: N(p.y, 60), scale: N(p.scale, 1), warm: N(p.warm, 0), loop: !!p.loop, seed: N(p.seed, 1) | 0 });
-        if (fr[c.frame]) cx(o).drawImage(fr[c.frame], 0, 0); return o; } },
-    out: { cat: '출력', name: '출력', ins: ['a'], params: [], run(c, ins) { return ins.a || mk(c.w, c.h); } }
-  };
+  const caches = new Map();   // 그래프 id → 캐시 (바뀐 노드와 그 아래만 다시)
+  const cacheOf = id => caches.get(id) || caches.set(id, C.createCache(64 * 1024 * 1024)).get(id);
 
-  // ---------------------------------------------------------------- 계산
-  /** 그래프에서 노드 하나의 그림 (cache: 이번 계산에서 이미 만든 것) */
-  async function renderNode(gr, id, cache, stack, fr) {
-    if (cache[id]) return cache[id];
-    const n = (gr.nodes || []).find(x => x.id === id), T = n && TYPES[n.type];
-    const frames = Math.max(1, gr.frames | 0 || 1), frame = ((fr | 0) % frames + frames) % frames;
-    const c = { w: Math.max(1, gr.w | 0 || 32), h: Math.max(1, gr.h | 0 || 32), frame, frames, t: frame / frames, fps: Math.max(1, gr.fps | 0 || 8) };
-    if (!T || (stack || []).includes(id)) return mk(c.w, c.h);   // 없는 노드 · 돌고 도는 연결
-    const ins = {};
-    for (const port of T.ins) { const l = (gr.links || []).find(x => x.to === id && x.port === port); ins[port] = l ? await renderNode(gr, l.from, cache, [...(stack || []), id], fr) : null; }
-    const p = Object.assign({}, ...T.params.map(([k, , , d]) => ({ [k]: d })), n.p || {});
-    CUR.t = c.t; CUR.frame = c.frame; CUR.frames = c.frames;   // 입력을 계산하는 동안 바뀌지 않음 (같은 프레임)
-    let out; try { out = await T.run(c, ins, p); } catch (e) { out = mk(c.w, c.h); PDM.log && PDM.log(`노드 「${T.name}」 계산 오류: ${e.message || e}`, 'warn'); }
-    return (cache[id] = out);
-  }
-  async function evaluate(gr, cache, fr) { const o = (gr.nodes || []).find(x => x.type === 'out'); return o ? renderNode(gr, o.id, cache || {}, null, fr) : mk(Math.max(1, gr.w | 0), Math.max(1, gr.h | 0)); }
-  /** 모든 프레임을 차례로 */
-  async function evaluateAll(gr) { const n = Math.max(1, gr.frames | 0 || 1), out = []; for (let f = 0; f < n; f++) out.push(await evaluate(gr, {}, f)); return out; }
-  /** 프레임들을 한 장의 시트로 (cols 칸씩 줄바꿈 · 0 = 한 줄) */
-  function toSheet(frames, cols) { const n = frames.length, c = cols > 0 ? Math.min(cols, n) : n, w = frames[0].width, hh = frames[0].height, o = mk(w * c, hh * Math.ceil(n / c)), g = cx(o);
-    frames.forEach((f, i) => g.drawImage(f, (i % c) * w, Math.floor(i / c) * hh)); return o; }
-  PDM.compose = { TYPES, evaluate, evaluateAll, toSheet, render: (gr, id, fr) => renderNode(gr, id, {}, null, fr) };
+  // ---------------------------------------------------------------- 예전 API (다른 편집기 · 플러그인용 — 결과는 캔버스)
+  async function evaluate(gr, _cache, fr) { const r = await C.evaluate(gr, { frame: fr | 0, cache: cacheOf(gr.id || '_'), host }); return toCanvas(r.out); }
+  async function evaluateAll(gr) { const r = await C.evaluateFrames(gr, { cache: cacheOf(gr.id || '_'), host }); return r.frames.map(toCanvas); }
+  function toSheet(frames, cols) { return toCanvas(C.sheet(frames.map(fromCanvas), cols | 0)); }
+  async function render(gr, id, fr) { const r = await C.evaluate(gr, { frame: fr | 0, target: id, host, cache: cacheOf(gr.id || '_') }); const v = r.values[id]; return C.isImg(v) ? toCanvas(v) : mk(gr.w | 0 || 32, gr.h | 0 || 32); }
+  PDM.compose = { TYPES, core: C, host, evaluate, evaluateAll, toSheet, render };
+  PDM.composeExprOk = C.exprOk;
 
-  // ---------------------------------------------------------------- 새 그래프 · 예시
+  // ---------------------------------------------------------------- 새 그래프 · 예제
   let seq = 0; const nid = () => 'n' + Date.now().toString(36).slice(-4) + (seq++).toString(36);
   const PRESETS = { blank: '빈 그래프', wall: '배경: 돌벽', floor: '배경: 바닥 타일', sky: '배경: 그라데이션 하늘', object: '오브젝트: 그림 + 외곽선 + 그림자', fountain: '움직임: 분수 (파티클 · 8프레임)', water: '움직임: 일렁이는 물 타일 (8프레임)' };
+  for (const [k, t] of Object.entries(C.TEMPLATES)) PRESETS['tpl:' + k] = '예제: ' + t.name;
   function make(id, preset) {
-    const g = { id, name: id, w: 64, h: 64, frames: 1, fps: 8, out: '', nodes: [], links: [] };
+    if (preset && preset.startsWith('tpl:')) { const g = C.template(preset.slice(4), { id, name: (C.TEMPLATES[preset.slice(4)] || {}).name || id }, nid); return g; }
+    const g = { id, name: id, w: 64, h: 64, frames: 1, fps: 8, out: '', fmt: C.FORMAT, nodes: [], links: [] };
     const add = (type, x, y, p) => { const n = { id: nid(), type, x, y, p: p || {} }; g.nodes.push(n); return n.id; }, link = (from, to, port) => g.links.push({ from, to, port: port || 'a' });
     if (preset === 'wall') { const a = add('bricks', 20, 30, { kind: 'bricks', bw: 16, bh: 8, c1: '#7a7a7a', c2: '#231b3b', vary: 18 }), b = add('noise', 20, 230, { scale: 6, octaves: 3 }), m = add('blend', 240, 110, { mode: 'multiply', alpha: 55 }), p = add('palette', 460, 110, { pal: 'levels', levels: 5, dither: true }), o = add('out', 680, 110); link(a, m, 'a'); link(b, m, 'b'); link(m, p); link(p, o); }
     else if (preset === 'floor') { const a = add('bricks', 20, 30, { kind: 'grid', bw: 16, bh: 16, c1: '#4b3f73', c2: '#231b3b', vary: 10 }), b = add('noise', 20, 230, { scale: 4, octaves: 2, contrast: 140 }), m = add('blend', 240, 110, { mode: 'overlay', alpha: 45 }), o = add('out', 460, 110); link(a, m, 'a'); link(b, m, 'b'); link(m, o); }
@@ -272,38 +68,37 @@
     return g;
   }
   const ops = PDM.listOps({ K, label: '합성 그림', title: '노드 합성기', icon: '🧩', prefix: 'comp', make, presets: PRESETS, clean: c => { c.out = ''; } });
+  const extOn = () => store.edit('project', '확장 기능 켜기: 노드 합성기', r => { r.extensions = Object.assign({}, r.extensions, { compose: true }); });
+  const write = async (rel, canvasOrUrl) => { await pdm.writeDataURL(store.abs(rel), typeof canvasOrUrl === 'string' ? canvasOrUrl : canvasOrUrl.toDataURL('image/png')); PDM.assets.invalidate(rel); };
 
-  /** 다른 편집기의 그림을 노드 합성기로: 원본을 assets/compose/src_… 로 복사해 "그림 파일" 노드에 넣고, 저장 경로는 원래 파일(saveRel)로 → 저장하면 그 그림이 바뀜 */
-  /** 이펙트 이미터의 알갱이 그림을 노드 합성기로: 이미 이 파일을 만드는 그래프가 있으면 그것을 열고, 그림이 있으면 그 그림에서, 없으면 새 그래프(흰 동그라미 + 번짐)로 시작. 돌려줌: 그림 경로 */
+  /** 이펙트 이미터의 알갱이 그림을 노드 합성기로 (12차와 같음) */
   PDM.compose.forEffect = async function (fx, em) {
     const e = (fx.emitters || [])[em]; if (!e) return null;
     const sp = e.sprite || {}, png = sp.png && !/^(game|builtin):/.test(sp.png) ? sp.png : '';
-    const on = () => store.edit('project', '확장 기능 켜기: 노드 합성기', r => { r.extensions = Object.assign({}, r.extensions, { compose: true }); });
     const have = png && list().find(x => (x.out || `assets/compose/${x.id}.png`) === png);
-    if (have) { on(); ops.show(have.id); return png; }
+    if (have) { extOn(); ops.show(have.id); return png; }
     if (png) { const fw = +sp.fw > 0 ? +sp.fw : 0, fh = +sp.fh > 0 ? +sp.fh : 0; await PDM.compose.fromImage(png, png, fw || 16, fh || 16); return png; }
     const rel = `assets/fx/${fx.id}_${em + 1}.png`;
     let id = String(fx.id + '_' + (em + 1)).replace(/[^A-Za-z0-9_]/g, '_'), k = 2; const base = id; while (list().some(x => x.id === id)) id = base + '_' + k++;
     const g = make(id, 'blank'); g.name = `${fx.name || fx.id} 알갱이 ${em + 1}`; g.w = 16; g.h = 16; g.out = rel;
     const o = g.nodes.find(n => n.type === 'out'), a = { id: nid(), type: 'shape', x: 40, y: 80, p: { kind: 'ellipse', color: '#ffffff', w: 45, h: 45 } }, b = { id: nid(), type: 'glow', x: 260, y: 80, p: {} };
     g.nodes.unshift(a, b); g.links.push({ from: a.id, to: b.id, port: 'a' }, { from: b.id, to: o.id, port: 'a' }); o.x = 480; o.y = 80;
-    try { const img = await evaluate(g, {}, 0); await pdm.writeDataURL(store.abs(rel), img.toDataURL('image/png')); PDM.assets.invalidate(rel); if (PDM.effects && PDM.effects.invalidate) PDM.effects.invalidate(rel); }
+    try { const img = await evaluate(g, null, 0); await write(rel, img); if (PDM.effects && PDM.effects.invalidate) PDM.effects.invalidate(rel); }
     catch (er) { toast('알갱이 그림을 만들지 못했습니다: ' + (er.message || er), 'bad'); return null; }
-    on();
+    extOn();
     store.transaction('알갱이 그림 (노드 합성기)', () => {
-      store.edit(K, '합성 그림 추가', r => { r.list = r.list || []; r.list.push(g); });
+      store.edit(K, '합성 그림 추가', r => { r.list = r.list || []; r.list.push(g); r.written = Object.assign({}, r.written, { [rel]: id }); });
       store.edit('effects', '알갱이 그림', r => { const f = r.list.find(x => x.id === fx.id), e2 = f && f.emitters[em]; if (e2) e2.sprite = Object.assign({ fps: 10 }, e2.sprite || {}, { png: rel, fw: 0, fh: 0, frames: '', anim: 'none' }); });
     });
     ops.show(id); return rel;
   };
-  /** 화면 필터의 그림 층을 노드 합성기로: 이 파일을 만드는 그래프가 있으면 열고, 그림이 있으면 그 그림에서, 없으면 새 그래프(64×64 노이즈)로 시작 */
+  /** 화면 필터의 그림 층을 노드 합성기로 (12차와 같음) */
   PDM.compose.forFilter = async function (f, li) {
     const l = (f.layers || [])[li]; if (!l) return null;
     const png = l.png && !/^(game|builtin):/.test(l.png) ? l.png : '';
-    const on = () => store.edit('project', '확장 기능 켜기: 노드 합성기', r => { r.extensions = Object.assign({}, r.extensions, { compose: true }); });
     const have = png && list().find(x => (x.out || `assets/compose/${x.id}.png`) === png);
-    if (have) { on(); ops.show(have.id); return png; }
-    const shared = png && /^assets\/filters\/[a-z]+\.png$/.test(png);   // 기본 그림은 여러 필터가 같이 쓰므로 사본으로
+    if (have) { extOn(); ops.show(have.id); return png; }
+    const shared = png && /^assets\/filters\/[a-z]+\.png$/.test(png);
     const rel = !png || shared ? `assets/filters/${f.id}_${li + 1}.png` : png;
     let id = String(f.id + '_' + (li + 1)).replace(/[^A-Za-z0-9_]/g, '_'), k = 2; const base = id; while (list().some(x => x.id === id)) id = base + '_' + k++;
     const g = make(id, 'blank'); g.name = `${f.name || f.id} 필터 그림 ${li + 1}`; g.w = 64; g.h = 64; g.out = rel;
@@ -313,15 +108,16 @@
       if (im) { g.w = im.width; g.h = im.height; }
       const a = { id: nid(), type: 'image', x: 40, y: 80, p: { file: src, fit: 'topleft' } }; g.nodes.unshift(a); g.links.push({ from: a.id, to: o.id, port: 'a' }); }
     else { const a = { id: nid(), type: 'noise', x: 40, y: 80, p: { scale: 8, octaves: 3 } }, b = { id: nid(), type: 'threshold', x: 260, y: 80, p: { level: 150 } }; g.nodes.unshift(a, b); g.links.push({ from: a.id, to: b.id, port: 'a' }, { from: b.id, to: o.id, port: 'a' }); }
-    try { const img = await evaluate(g, {}, 0); await pdm.writeDataURL(store.abs(rel), img.toDataURL('image/png')); PDM.assets.invalidate(rel); if (PDM.filters) PDM.filters.invalidate(rel); }
+    try { const img = await evaluate(g, null, 0); await write(rel, img); if (PDM.filters) PDM.filters.invalidate(rel); }
     catch (er) { toast('필터 그림을 만들지 못했습니다: ' + (er.message || er), 'bad'); return null; }
-    on();
+    extOn();
     store.transaction('필터 그림 (노드 합성기)', () => {
-      store.edit(K, '합성 그림 추가', r => { r.list = r.list || []; r.list.push(g); });
+      store.edit(K, '합성 그림 추가', r => { r.list = r.list || []; r.list.push(g); r.written = Object.assign({}, r.written, { [rel]: id }); });
       store.edit('filters', '필터 그림', r => { const x = r.list.find(y => y.id === f.id), l2 = x && x.layers[li]; if (l2) Object.assign(l2, { png: rel, frames: 1, fw: 0 }); });
     });
     ops.show(id); return rel;
   };
+  /** 다른 편집기의 그림을 노드 합성기로: 원본을 assets/compose/src_… 로 복사해 "그림 파일" 노드에 넣음 (12차와 같음) */
   PDM.compose.fromImage = async function (rel, saveRel, w, hh) {
     const base = String(saveRel || rel).replace(/\\/g, '/').split('/').pop().replace(/\.png$/i, '').replace(/[^A-Za-z0-9_]/g, '_') || 'image';
     let id = base, k = 2; while (list().some(x => x.id === id)) id = base + '_' + k++;
@@ -331,237 +127,491 @@
     let im = null; try { im = await PDM.assets.load(src); } catch (_) { im = null; }
     const g = make(id, 'blank'); g.name = base; g.w = (im && im.width) || w || 32; g.h = (im && im.height) || hh || 32; g.out = saveRel && !/^(game|builtin):/.test(saveRel) ? saveRel : `assets/compose/${id}.png`;
     const a = { id: nid(), type: 'image', x: 40, y: 110, p: { file: src, fit: 'topleft' } }; g.nodes.unshift(a); g.links.push({ from: a.id, to: g.nodes.find(n => n.type === 'out').id, port: 'a' });
-    store.edit('project', '확장 기능 켜기: 노드 합성기', r => { r.extensions = Object.assign({}, r.extensions, { compose: true }); });
-    store.edit(K, '합성 그림 추가', r => { r.list = r.list || []; r.list.push(g); });
+    extOn();
+    store.edit(K, '합성 그림 추가', r => { r.list = r.list || []; r.list.push(g); if (saveRel) r.written = Object.assign({}, r.written, { [g.out]: id }); });
     ops.show(id); return id;
   };
 
-  // ---------------------------------------------------------------- 화면
-  const NW = 150, NHEAD = 22, THUMB = 64;
-  const nodeH = T => NHEAD + THUMB + 14 + Math.max(0, T.ins.length - 1) * 0;
-  const portY = (T, i) => NHEAD + 14 + i * 22;
+  // ---------------------------------------------------------------- 화면 상수 · 저장되는 화면 설정
+  const NW = 156, NHEAD = 24, THUMB = 64, PORT_GAP = 18;
+  const PCOL = { image: '#5fd6b4', mask: '#c8c8d8', number: '#f0a24a', color: '#e07ab8' };
+  const LS = { get(k, d) { try { const v = localStorage.getItem('pdm.compose.' + k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } }, set(k, v) { try { localStorage.setItem('pdm.compose.' + k, JSON.stringify(v)); } catch (_) { /* 저장 안 됨 */ } } };
+  /** 노드에 그릴 입력 칸: 그림 · 마스크 칸 + 이어진 값 칸(p:…) */
+  const shownPorts = (gr, n, T) => T.ins.concat(C.inPorts(T).filter(q => q.param && gr.links.some(l => l.to === n.id && l.port === q.k)));
+  const nodeHeight = (gr, n, T) => NHEAD + (T.out === 'number' || T.out === 'color' ? 30 : THUMB + 14) + Math.max(0, shownPorts(gr, n, T).length - 3) * PORT_GAP;
+  const portY = i => NHEAD + 12 + i * PORT_GAP;
+  const fmtVal = v => typeof v === 'number' ? (Math.round(v * 1000) / 1000).toString() : String(v);
+  let autosaveTimer = 0;
 
   PDM.registerEditor({
     id: K, icon: '🧩', title: () => '노드 합성기',
     match: k => k === K,
     tree: () => store.isOpen ? [ops.treeNode(57)] : [],
     render(key, ctx) {
-      const st = ctx.state = ctx.state || { sel: null, tile: false, zoom: 4, frame: 0, play: false, gz: 1 };
+      const st = ctx.state = ctx.state || { sel: [], tile: false, zoom: 4, frame: 0, play: false, gz: 1, q: '', bg: LS.get('bg', 'checker'), compare: false, auto: LS.get('auto', true), left: LS.get('left', true), right: LS.get('right', true), cat: '' };
+      if (!Array.isArray(st.sel)) st.sel = st.sel ? [st.sel] : [];
       const all = list(); ops.take(st);
       if (!all.some(x => x.id === st.id)) st.id = (all[0] || {}).id;
       const idx = all.findIndex(x => x.id === st.id), gr = all[idx];
-      const head = h('div', { class: 'hstack wrap mb-4' },
-        all.map(x => h('button', { class: 'btn sm' + (x.id === st.id ? ' pri' : ''), onclick: () => { st.id = x.id; st.sel = null; ctx.refresh(); } }, x.name || x.id)));
-      const intro = h('p', { class: 'hint' }, '노드를 이어서 배경 · 오브젝트 그림을 만듭니다. 숫자 칸에는 식(t · frame)을 넣어 움직이게 할 수 있고, 프레임 수를 늘리면 스프라이트 시트로 저장됩니다. Ctrl+휠 = 그래프 확대 · Delete = 고른 노드 삭제. 노드 오른쪽 점(출력)을 끌어 다른 노드의 왼쪽 점(입력)에 놓으면 이어지고, "출력" 노드에 이어진 그림이 결과입니다. 결과는 PNG 로 저장해 스프라이트 · 타일셋 · 일러스트로 씁니다.');
-      if (!gr) return h('div', { class: 'editor' }, h('h2', {}, '🧩 노드 합성기'), intro, ops.bar(null));
+      const intro = h('p', { class: 'hint' }, '노드를 이어서 픽셀 아트 · 타일 · 이펙트 그림을 만듭니다. 출력 점(오른쪽)을 끌어 입력 점(왼쪽)에 놓으면 연결 — 종류(그림 · 마스크 · 숫자 · 색)가 맞아야 이어집니다. 숫자 · 색 노드를 노드 몸통에 놓으면 그 노드의 숫자 · 색 칸에 이어집니다. 빈 곳 끌기 = 여러 개 고르기 · 가운데 단추(또는 Space+끌기) = 화면 이동 · Ctrl+휠 = 확대 · F = 화면 맞춤 · Delete = 지우기 · Ctrl+C/V/D = 복사 · 붙여넣기 · 복제.');
+      const head = h('div', { class: 'hstack wrap mb-2' }, all.map(x => h('button', { class: 'btn sm' + (x.id === st.id ? ' pri' : ''), onclick: () => { st.id = x.id; st.sel = []; ctx.refresh(); } }, x.name || x.id)));
+      if (!gr) return h('div', { class: 'editor cmp-editor' }, h('h2', {}, '🧩 노드 합성기'), intro, ops.bar(null), templateBox(null));
+      const edit = (label, fn, silent) => { const r = store.edit(K, label, d => fn(d.list[idx]), silent ? { silent: true } : undefined); if (r) scheduleAutosave(); return r; };
+      const cur = () => (store.get(K).list || [])[idx];
 
-      const edit = (label, fn, silent) => store.edit(K, label, r => fn(r.list[idx]), silent ? { silent: true } : undefined);
-      // ---- 그래프 영역
-      const area = h('div', { style: { position: 'relative', width: '1600px', height: '900px' } });
-      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('width', 1600); svg.setAttribute('height', 900); svg.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none';
+      // ================= 그래프 영역
+      const ext = () => { let mx = 1200, my = 700; for (const n of gr.nodes) { mx = Math.max(mx, (n.x || 0) + NW + 400); my = Math.max(my, (n.y || 0) + 300); } return [mx, my]; };
+      const [AW, AH] = ext();
+      const area = h('div', { class: 'cmp-area', style: { position: 'relative', width: AW + 'px', height: AH + 'px' } });
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('width', AW); svg.setAttribute('height', AH); svg.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none;overflow:visible';
       area.append(svg);
-      const scroll = h('div', { style: { overflow: 'auto', flex: 1, minWidth: 0, height: '62vh', border: '1px solid var(--line)', borderRadius: '8px', background: 'var(--graph-bg, var(--bg))' } }, area);
-      const thumbs = {}, els = {};
+      const scroll = h('div', { class: 'cmp-scroll', tabindex: 0 }, area);
+      const thumbs = {}, els = {}, badges = {}, vals = {};
       const pos = {}; gr.nodes.forEach(n => { pos[n.id] = { x: n.x || 0, y: n.y || 0 }; });
-      const outPt = n => [pos[n.id].x + NW, pos[n.id].y + NHEAD + 14], inPt = (n, port) => [pos[n.id].x, pos[n.id].y + portY(TYPES[n.type], Math.max(0, TYPES[n.type].ins.indexOf(port)))];
-      function drawLinks(temp) {
-        svg.innerHTML = '';
-        const path = (a, b, cls, id) => { const d = Math.max(30, Math.abs(b[0] - a[0]) * .5), p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-          p.setAttribute('d', `M${a[0]},${a[1]} C${a[0] + d},${a[1]} ${b[0] - d},${b[1]} ${b[0]},${b[1]}`); p.setAttribute('fill', 'none'); p.setAttribute('stroke', cls); p.setAttribute('stroke-width', 2);
-          if (id !== undefined) { p.style.pointerEvents = 'stroke'; p.style.cursor = 'pointer'; p.addEventListener('click', () => edit('연결 끊기', g => { g.links.splice(id, 1); })); const t = document.createElementNS('http://www.w3.org/2000/svg', 'title'); t.textContent = '누르면 연결을 끊습니다'; p.append(t); }
+      const nodeOf = id => gr.nodes.find(x => x.id === id);
+      const isSel = id => st.sel.includes(id);
+      let analysis = C.analyze(gr), lastRes = null;
+      const outPt = n => [pos[n.id].x + NW, pos[n.id].y + NHEAD + 12];
+      const inPt = (n, port) => { const T = TYPES[n.type]; if (!T) return [pos[n.id].x, pos[n.id].y + NHEAD]; const sp = shownPorts(gr, n, T), i = sp.findIndex(q => q.k === port); return [pos[n.id].x, pos[n.id].y + portY(i < 0 ? 0 : i)]; };
+      // 고른 노드가 기대는 노드들 (윗줄) — 연결을 굵게
+      const upstream = () => { const s = new Set(); const walk = id => { for (const u of analysis.up[id] || []) if (!s.has(u.from)) { s.add(u.from); walk(u.from); } }; st.sel.forEach(walk); return s; };
+      function drawLinks(temp, guides) {
+        svg.innerHTML = ''; const ns = 'http://www.w3.org/2000/svg', ups = upstream();
+        const path = (a, b, color, opts) => { const d = Math.max(30, Math.abs(b[0] - a[0]) * .5), p = document.createElementNS(ns, 'path');
+          p.setAttribute('d', `M${a[0]},${a[1]} C${a[0] + d},${a[1]} ${b[0] - d},${b[1]} ${b[0]},${b[1]}`); p.setAttribute('fill', 'none'); p.setAttribute('stroke', color); p.setAttribute('stroke-width', opts.w || 2);
+          if (opts.dash) p.setAttribute('stroke-dasharray', '5 4'); if (opts.op) p.setAttribute('opacity', opts.op);
+          if (opts.i !== undefined) { p.style.pointerEvents = 'stroke'; p.style.cursor = 'pointer'; p.dataset.link = opts.i; p.addEventListener('click', () => edit('연결 끊기', g => { g.links.splice(opts.i, 1); })); const t = document.createElementNS(ns, 'title'); t.textContent = (opts.err ? '⚠ ' + opts.err + ' · ' : '') + '누르면 연결을 끊습니다'; p.append(t); }
           svg.append(p); };
-        gr.links.forEach((l, i) => { const a = gr.nodes.find(n => n.id === l.from), b = gr.nodes.find(n => n.id === l.to); if (a && b && TYPES[a.type] && TYPES[b.type]) path(outPt(a), inPt(b, l.port), '#5fd6b4', i); });
-        if (temp) path(temp[0], temp[1], '#ffe27a');
+        gr.links.forEach((l, i) => { const a = nodeOf(l.from), b = nodeOf(l.to); if (!a || !b) return; const TA = TYPES[a.type], err = analysis.linkErrors[i];
+          const hot = st.sel.length && (isSel(l.to) || ups.has(l.to)) && (ups.has(l.from) || isSel(l.from));
+          path(outPt(a), inPt(b, l.port), err ? '#ff6b6b' : PCOL[(TA || {}).out] || '#888', { i, dash: !!err, err, w: hot ? 3.5 : 2, op: st.sel.length && !hot ? .55 : 1 }); });
+        if (temp) path(temp[0], temp[1], temp[2] || '#ffe27a', {});
+        for (const gd of guides || []) { const ln = document.createElementNS(ns, 'line'); ln.setAttribute('x1', gd[0]); ln.setAttribute('y1', gd[1]); ln.setAttribute('x2', gd[2]); ln.setAttribute('y2', gd[3]); ln.setAttribute('stroke', '#ffe27a'); ln.setAttribute('stroke-dasharray', '3 3'); svg.append(ln); }
       }
+      const order = {}; analysis.order.forEach((id, i) => { order[id] = i + 1; });
       gr.nodes.forEach(n => {
-        const T = TYPES[n.type]; if (!T) return;
-        const cv = h('canvas', { width: THUMB, height: THUMB, class: 'checker', style: { imageRendering: 'pixelated', display: 'block', margin: '0 auto', borderRadius: '3px' } }); thumbs[n.id] = cv;
-        const el = h('div', { 'data-n': n.id, style: { position: 'absolute', left: pos[n.id].x + 'px', top: pos[n.id].y + 'px', width: NW + 'px', background: 'var(--bg3)', border: '1.5px solid ' + (st.sel === n.id ? 'var(--accent)' : 'var(--line)'), borderRadius: '8px', boxShadow: '0 2px 8px var(--shadow)', userSelect: 'none', cursor: 'grab' } },
-          h('div', { style: { height: NHEAD + 'px', lineHeight: NHEAD + 'px', padding: '0 8px', fontSize: '12px', fontWeight: 600, borderBottom: '1px solid var(--line)', whiteSpace: 'nowrap', overflow: 'hidden', background: n.type === 'out' ? 'var(--accent-soft)' : '' } }, T.name),
-          h('div', { style: { padding: '6px 0 8px' } }, cv),
-          ...T.ins.map((port, i) => h('div', { 'data-in': port, title: '입력' + (T.labels ? ': ' + T.labels[port] : ''), style: { position: 'absolute', left: '-7px', top: (portY(T, i) - 6) + 'px', width: '12px', height: '12px', borderRadius: '50%', border: '2px solid var(--good)', background: 'var(--bg)' } },
-            T.labels ? h('span', { style: { position: 'absolute', left: '14px', top: '-4px', fontSize: '10px', color: 'var(--mute)', pointerEvents: 'none', whiteSpace: 'nowrap', textShadow: '0 0 3px var(--bg3)' } }, T.labels[port]) : null)),
-          n.type !== 'out' ? h('div', { 'data-out': '1', title: '끌어서 다른 노드의 입력에 놓기', style: { position: 'absolute', right: '-7px', top: (NHEAD + 8) + 'px', width: '12px', height: '12px', borderRadius: '50%', border: '2px solid var(--good)', background: 'var(--good)', cursor: 'crosshair' } }) : null);
+        const T = TYPES[n.type];
+        if (!T) {   // 모르는 노드: 값은 그대로 지킴 (지우기만 할 수 있음)
+          const el = h('div', { 'data-n': n.id, class: 'cmp-node unknown' + (isSel(n.id) ? ' sel' : ''), style: { left: pos[n.id].x + 'px', top: pos[n.id].y + 'px', width: NW + 'px' }, title: '이 판의 편집기에 없는 노드 — 값은 그대로 저장됩니다' },
+            h('div', { class: 'cmp-head' }, '❓ ' + n.type), h('div', { class: 'cmp-body hint' }, '모르는 노드'));
+          els[n.id] = el; area.append(el); return;
+        }
+        const val = T.out === 'number' || T.out === 'color';
+        const cv = val ? null : h('canvas', { width: THUMB, height: THUMB, class: 'checker cmp-thumb' }); if (cv) thumbs[n.id] = cv;
+        const vv = val ? h('div', { class: 'cmp-val mono' }, '…') : null; if (vv) vals[n.id] = vv;
+        const badge = h('span', { class: 'cmp-badge', title: '실행 순서' }, '#' + (order[n.id] || '?')); badges[n.id] = badge;
+        const sp = shownPorts(gr, n, T);
+        const el = h('div', { 'data-n': n.id, class: 'cmp-node' + (isSel(n.id) ? ' sel' : '') + (n.type === 'out' ? ' out' : ''), style: { left: pos[n.id].x + 'px', top: pos[n.id].y + 'px', width: NW + 'px', minHeight: nodeHeight(gr, n, T) + 'px' }, title: T.desc || T.name },
+          h('div', { class: 'cmp-head' }, badge, h('span', { class: 'cmp-name' }, T.name), h('span', { class: 'cmp-dot', 'data-dot': n.id })),
+          h('div', { class: 'cmp-body' }, cv || vv),
+          ...sp.map((q, i) => h('div', { 'data-in': q.k, class: 'cmp-port in', title: `입력 · ${C.PORT_TYPES[q.type]}${q.label ? ': ' + q.label : ''} — Alt+누르기 = 연결 끊기`, style: { top: (portY(i) - 6) + 'px', borderColor: PCOL[q.type], background: q.param ? PCOL[q.type] : 'var(--bg)' } },
+            h('span', { class: 'cmp-plabel' }, q.param ? '⟵ ' + q.label.replace(/\s*\(.*\)$/, '') : q.label || ''))),
+          n.type !== 'out' ? h('div', { 'data-out': '1', class: 'cmp-port out', title: `출력 · ${C.PORT_TYPES[T.out]} — 끌어서 입력에 놓기`, style: { top: (NHEAD + 6) + 'px', borderColor: PCOL[T.out], background: PCOL[T.out] } }) : null);
         els[n.id] = el; area.append(el);
       });
       drawLinks();
-      // 끌기: 노드 이동 · 출력 점에서 연결
-      let drag = null;
-      const at = e => { const r = area.getBoundingClientRect(); return [(e.clientX - r.left) / st.gz, (e.clientY - r.top) / st.gz]; };
-      const applyGz = () => { area.style.transform = `scale(${st.gz})`; area.style.transformOrigin = '0 0'; };
+      // ---- 확대 · 이동 · 화면 맞춤
+      const applyGz = () => { area.style.transform = `scale(${st.gz})`; area.style.transformOrigin = '0 0'; area.style.marginRight = (AW * (st.gz - 1)) + 'px'; area.style.marginBottom = (AH * (st.gz - 1)) + 'px'; if (zoomLbl) zoomLbl.textContent = Math.round(st.gz * 100) + '%'; };
+      let zoomLbl = null;
+      const setGz = (z, cxp, cyp) => { const old = st.gz; st.gz = clamp(Math.round(z * 20) / 20, .25, 2.5); const r = scroll.getBoundingClientRect(), px = cxp === undefined ? r.width / 2 : cxp, py = cyp === undefined ? r.height / 2 : cyp;
+        const gx = (scroll.scrollLeft + px) / old, gy = (scroll.scrollTop + py) / old; applyGz(); scroll.scrollLeft = gx * st.gz - px; scroll.scrollTop = gy * st.gz - py; };
+      const fit = () => { if (!gr.nodes.length) return; let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9; for (const n of gr.nodes) { const T = TYPES[n.type]; x0 = Math.min(x0, pos[n.id].x); y0 = Math.min(y0, pos[n.id].y); x1 = Math.max(x1, pos[n.id].x + NW); y1 = Math.max(y1, pos[n.id].y + (T ? nodeHeight(gr, n, T) : 60)); }
+        const r = scroll.getBoundingClientRect(); st.gz = clamp(Math.min((r.width - 40) / (x1 - x0 + 40), (r.height - 40) / (y1 - y0 + 40)), .25, 1.5); applyGz(); scroll.scrollLeft = (x0 - 20) * st.gz; scroll.scrollTop = (y0 - 20) * st.gz; };
       applyGz();
-      scroll.addEventListener('wheel', e => { if (!e.ctrlKey) return; e.preventDefault(); st.gz = clamp(Math.round((st.gz + (e.deltaY < 0 ? .1 : -.1)) * 10) / 10, .4, 2); applyGz(); }, { passive: false });
-      const delSel = () => { const id = st.sel, n = gr.nodes.find(x => x.id === id); if (!n || n.type === 'out') return; st.sel = null; edit('노드 삭제', g => { g.nodes = g.nodes.filter(x => x.id !== id); g.links = g.links.filter(l => l.from !== id && l.to !== id); }); };
-      const onKey = e => { if (!area.isConnected || document.querySelector('.modal-bg')) return; if (/INPUT|TEXTAREA|SELECT/.test((document.activeElement || {}).tagName || '')) return; if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); delSel(); } };
-      addEventListener('keydown', onKey);
-      area.style.touchAction = 'none';   // 태블릿 펜 · 터치로 끌 때 브라우저가 화면 스크롤로 가져가지 않게
+      scroll.addEventListener('wheel', e => { if (!e.ctrlKey) return; e.preventDefault(); const r = scroll.getBoundingClientRect(); setGz(st.gz * (e.deltaY < 0 ? 1.1 : 1 / 1.1), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+      // ---- 고르기 · 끌기 · 연결
+      const at = e => { const r = area.getBoundingClientRect(); return [(e.clientX - r.left) / st.gz, (e.clientY - r.top) / st.gz]; };
+      const selectOnly = ids => { st.sel = ids.slice(); for (const [id, el] of Object.entries(els)) el.classList.toggle('sel', isSel(id)); drawLinks(); drawSide(); };
+      let drag = null, spaceDown = false;
+      area.style.touchAction = 'none';
+      area.addEventListener('dblclick', e => { if (e.target.closest('[data-n]')) return; const p = at(e); quickAdd(p[0], p[1]); });
       area.addEventListener('pointerdown', e => {
-        const ne = e.target.closest('[data-n]'); if (!ne || e.button !== 0) { if (!ne && st.sel) { st.sel = null; ctx.refresh(); } return; }
-        const id = ne.dataset.n, n = gr.nodes.find(x => x.id === id), p = at(e); e.preventDefault();
-        if (e.target.closest('[data-out]')) drag = { type: 'link', from: id, a: outPt(n) };
-        else drag = { type: 'move', id, ox: p[0] - pos[id].x, oy: p[1] - pos[id].y, moved: false };
+        const ne = e.target.closest('[data-n]');
+        if (e.button === 1 || (e.button === 0 && spaceDown)) { e.preventDefault(); drag = { type: 'pan', sx: e.clientX, sy: e.clientY, l: scroll.scrollLeft, t: scroll.scrollTop }; return; }
+        if (e.button !== 0) return;
+        const p = at(e);
+        if (!ne) { e.preventDefault(); drag = { type: 'box', a: p, b: p, add: e.shiftKey || e.ctrlKey || e.metaKey, base: st.sel.slice(), el: null }; return; }
+        const id = ne.dataset.n, n = nodeOf(id); e.preventDefault();
+        const pe = e.target.closest('[data-in]');
+        if (pe && e.altKey) { edit('연결 끊기', g => { g.links = g.links.filter(l => !(l.to === id && l.port === pe.dataset.in)); }); return; }
+        if (e.target.closest('[data-out]')) { drag = { type: 'link', from: id, a: outPt(n), color: PCOL[(TYPES[n.type] || {}).out] }; return; }
+        if (e.shiftKey || e.ctrlKey || e.metaKey) { selectOnly(isSel(id) ? st.sel.filter(x => x !== id) : st.sel.concat(id)); return; }
+        if (!isSel(id)) selectOnly([id]);
+        drag = { type: 'move', id, ids: st.sel.slice(), start: p, orig: Object.fromEntries(st.sel.map(x => [x, Object.assign({}, pos[x])])), moved: false };
       });
-      const onMove = e => { if (!drag) return; if (!area.isConnected) { drag = null; return; } const p = at(e);
-        if (drag.type === 'move') { drag.moved = true; pos[drag.id] = { x: Math.max(0, Math.round((p[0] - drag.ox) / 10) * 10), y: Math.max(0, Math.round((p[1] - drag.oy) / 10) * 10) }; els[drag.id].style.left = pos[drag.id].x + 'px'; els[drag.id].style.top = pos[drag.id].y + 'px'; drawLinks(); }
-        else drawLinks([drag.a, p]); };
+      const onMove = e => { if (!drag) return; if (!area.isConnected) { drag = null; return; }
+        if (drag.type === 'pan') { scroll.scrollLeft = drag.l - (e.clientX - drag.sx); scroll.scrollTop = drag.t - (e.clientY - drag.sy); return; }
+        const p = at(e);
+        if (drag.type === 'box') { drag.b = p; const x0 = Math.min(drag.a[0], p[0]), y0 = Math.min(drag.a[1], p[1]), x1 = Math.max(drag.a[0], p[0]), y1 = Math.max(drag.a[1], p[1]);
+          if (!drag.el) { drag.el = h('div', { class: 'cmp-box' }); area.append(drag.el); } Object.assign(drag.el.style, { left: x0 + 'px', top: y0 + 'px', width: (x1 - x0) + 'px', height: (y1 - y0) + 'px' });
+          const hit = gr.nodes.filter(n => pos[n.id].x < x1 && pos[n.id].x + NW > x0 && pos[n.id].y < y1 && pos[n.id].y + 60 > y0).map(n => n.id);
+          st.sel = drag.add ? [...new Set(drag.base.concat(hit))] : hit; for (const [id, el] of Object.entries(els)) el.classList.toggle('sel', isSel(id)); return; }
+        if (drag.type === 'move') { drag.moved = true; let dx = p[0] - drag.start[0], dy = p[1] - drag.start[1];
+          // 정렬 보조선: 끌고 있는 노드의 왼쪽 · 가운데 · 위가 다른 노드와 6px 안이면 맞춤 (아니면 10px 격자)
+          const o = drag.orig[drag.id], nx = o.x + dx, ny = o.y + dy, guides = []; let sx = null, sy = null;
+          for (const n of gr.nodes) { if (drag.ids.includes(n.id)) continue; const q = pos[n.id];
+            if (sx === null && Math.abs(q.x - nx) < 6) { sx = q.x - o.x; guides.push([q.x, Math.min(q.y, ny) - 10, q.x, Math.max(q.y, ny) + 80]); }
+            if (sx === null && Math.abs(q.x + NW / 2 - (nx + NW / 2)) < 6) { sx = q.x - o.x; guides.push([q.x + NW / 2, Math.min(q.y, ny) - 10, q.x + NW / 2, Math.max(q.y, ny) + 80]); }
+            if (sy === null && Math.abs(q.y - ny) < 6) { sy = q.y - o.y; guides.push([Math.min(q.x, nx) - 10, q.y, Math.max(q.x, nx) + NW + 10, q.y]); } }
+          dx = sx !== null ? sx : Math.round((o.x + dx) / 10) * 10 - o.x; dy = sy !== null ? sy : Math.round((o.y + dy) / 10) * 10 - o.y;
+          for (const id of drag.ids) { const q = drag.orig[id]; pos[id] = { x: Math.max(0, q.x + dx), y: Math.max(0, q.y + dy) }; els[id].style.left = pos[id].x + 'px'; els[id].style.top = pos[id].y + 'px'; }
+          drawLinks(null, guides); return; }
+        drawLinks([drag.a, p, drag.color]); };
       const onUp = e => { if (!drag) return; const d = drag; drag = null; if (!area.isConnected) return;
-        if (d.type === 'move') { if (d.moved) edit('노드 이동', g => { const n = g.nodes.find(x => x.id === d.id); if (n) { n.x = pos[d.id].x; n.y = pos[d.id].y; } }, true); if (st.sel !== d.id || !d.moved) { st.sel = d.id; ctx.refresh(); } return; }
+        if (d.type === 'pan') return;
+        if (d.type === 'box') { if (d.el) d.el.remove(); selectOnly(st.sel); return; }
+        if (d.type === 'move') { if (d.moved) edit(d.ids.length > 1 ? `노드 ${d.ids.length}개 이동` : '노드 이동', g => { for (const id of d.ids) { const n = g.nodes.find(x => x.id === id); if (n) { n.x = pos[id].x; n.y = pos[id].y; } } }, true); drawLinks(); return; }
         const t = document.elementFromPoint(e.clientX, e.clientY), ne = t && t.closest && t.closest('[data-n]');
         if (!ne || ne.dataset.n === d.from) { drawLinks(); return; }
-        const to = ne.dataset.n, T = TYPES[(gr.nodes.find(x => x.id === to) || {}).type]; if (!T || !T.ins.length) { drawLinks(); return; }
-        const pe = t.closest('[data-in]'), used = p2 => gr.links.some(l => l.to === to && l.port === p2);
-        const port = pe ? pe.dataset.in : (T.ins.find(p2 => !used(p2)) || T.ins[0]);   // 점이 아니라 노드에 놓으면 빈 입력 칸에
-        edit('노드 연결', g => { g.links = g.links.filter(l => !(l.to === to && l.port === port)); g.links.push({ from: d.from, to, port }); }); };
-      addEventListener('pointermove', onMove); addEventListener('pointerup', onUp);
-      ctx.onDispose(() => { removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp); removeEventListener('keydown', onKey); if (playTimer) clearInterval(playTimer); });
-      let playTimer = 0;
-
-      // ---- 미리보기 (고른 노드 · 없으면 결과) + 계산
-      const big = h('canvas', { class: 'checker', style: { imageRendering: 'pixelated', borderRadius: '4px', maxWidth: '100%' } }), info = h('small', { class: 'hint' });
-      let token = 0, lastOut = null;
-      async function recompute() {
-        const my = ++token, cache = {}, g2 = (store.get(K).list || [])[idx]; if (!g2) return;
-        const nf = Math.max(1, g2.frames | 0 || 1); if (st.frame >= nf) st.frame = 0;
-        const out = await evaluate(g2, cache, st.frame);
-        for (const n of g2.nodes) if (!cache[n.id]) await renderNode(g2, n.id, cache, null, st.frame);
-        if (my !== token || !area.isConnected) return;
-        lastOut = out;
-        g2.nodes.forEach(n => { const cv = thumbs[n.id], im = cache[n.id]; if (!cv || !im) return; const g = cv.getContext('2d'); g.imageSmoothingEnabled = false; g.clearRect(0, 0, THUMB, THUMB);
-          const k = Math.min(THUMB / im.width, THUMB / im.height), w = Math.max(1, Math.round(im.width * k)), hh = Math.max(1, Math.round(im.height * k)); g.drawImage(im, (THUMB - w) / 2, (THUMB - hh) / 2, w, hh); });
-        const show = (st.sel && cache[st.sel]) || out, z = Math.max(1, st.zoom | 0), rep = st.tile ? 3 : 1;
-        big.width = show.width * z * rep; big.height = show.height * z * rep; const g = big.getContext('2d'); g.imageSmoothingEnabled = false;
-        for (let j = 0; j < rep; j++) for (let i = 0; i < rep; i++) g.drawImage(show, i * show.width * z, j * show.height * z, show.width * z, show.height * z);
-        const sn = g2.nodes.find(n => n.id === st.sel); info.textContent = `${sn ? '고른 노드: ' + TYPES[sn.type].name : '결과 (출력 노드)'} · ${show.width}×${show.height}` + (nf > 1 ? ` · 프레임 ${st.frame + 1}/${nf}` : '') + (st.tile ? ' · 3×3 으로 이어 붙여 봄' : '');
+        connect(d.from, ne.dataset.n, (t.closest('[data-in]') || {}).dataset ? t.closest('[data-in]').dataset.in : null, e); };
+      /** 연결: 칸을 정하지 않았으면 비어 있고 종류가 맞는 칸 (숫자 · 색이면 고르는 창) — 종류가 다르면 이유를 알림 */
+      async function connect(from, to, port, ev) {
+        const A = nodeOf(from), Bn = nodeOf(to), TA = A && TYPES[A.type], TB = Bn && TYPES[Bn.type];
+        if (!TA || !TB) { drawLinks(); return; }
+        const ports = C.inPorts(TB).filter(q => C.compatible(TA.out, q.type));
+        if (!ports.length) { toast(`「${TB.name}」 에는 ${C.PORT_TYPES[TA.out]}을(를) 이을 칸이 없습니다`, 'bad'); drawLinks(); return; }
+        let k = port;
+        if (k) { const q = C.portOf(TB, k); if (!q || !C.compatible(TA.out, q.type)) { toast(`종류가 맞지 않습니다: ${C.PORT_TYPES[TA.out]} → ${q ? C.PORT_TYPES[q.type] : '?'} — 연결하지 않았습니다`, 'bad'); drawLinks(); return; } }
+        else if (TA.out === 'number' || TA.out === 'color') { k = await pickPort(ports, ev); if (!k) { drawLinks(); return; } }
+        else { const used = q => gr.links.some(l => l.to === to && l.port === q.k); k = (ports.find(q => !used(q) && !q.param) || ports.find(q => !q.param) || ports[0]).k; }
+        // 연결하면 순환이 생기는지 미리 확인
+        const test = C.analyze({ nodes: gr.nodes, links: gr.links.filter(l => !(l.to === to && l.port === k)).concat({ from, to, port: k }) });
+        if (test.cycle.has(to)) { toast('순환 연결이 생겨 잇지 않았습니다 (출력이 다시 자기 입력으로 돌아옴)', 'bad'); drawLinks(); return; }
+        edit('노드 연결', g => { g.links = g.links.filter(l => !(l.to === to && l.port === k)); g.links.push({ from, to, port: k }); });
       }
-      // ---- 오른쪽: 미리보기 · 고른 노드의 값 · 저장
-      const sel = gr.nodes.find(n => n.id === st.sel), ST = sel && TYPES[sel.type];
-      const setP = (k, v) => { edit('노드 값', g => { const n = g.nodes.find(x => x.id === st.sel); if (n) { n.p = n.p || {}; n.p[k] = v; } }, true); recompute(); };
-      const paramEl = ([k, label, kind, def, opts]) => {
-        const cur = sel.p && sel.p[k] !== undefined ? sel.p[k] : def; let inp;
-        if (kind === 'num') { inp = h('input', { type: 'text', value: cur, class: 'mono', title: '숫자 또는 식 — t(0~1 한 바퀴) · frame · frames · pi · sin() cos() abs() floor() min() max() rand(n). 예: t*360 · sin(t*2*pi)*3' });
-          inp.oninput = () => { const v = inp.value.trim(), num = /^-?\d*\.?\d+$/.test(v); const ok = v !== '' && (num || PDM.composeExprOk(v)); inp.style.outline = ok ? '' : '1px solid var(--bad)'; if (ok) setP(k, num ? parseFloat(v) : v); };
-          // 다른 숫자 칸처럼 마우스를 올리고 휠로 ±1 (Shift ±10 · Alt ±0.1). 식(t*360 …)이 들어 있으면 그대로 둠
-          inp.title += ' · 마우스 휠 = ±1 (Shift ±10 · Alt ±0.1)';
-          inp.addEventListener('wheel', e => {
-            const v = inp.value.trim(); if (e.ctrlKey || (v !== '' && !/^-?\d*\.?\d+$/.test(v))) return;
-            e.preventDefault();
-            const step = e.altKey ? 0.1 : e.shiftKey ? 10 : 1, dec = e.altKey || /\.\d/.test(v) ? Math.max(1, (v.split('.')[1] || '').length) : 0;
-            const n = (parseFloat(v) || 0) + (e.deltaY < 0 ? step : -step);
-            inp.value = dec ? n.toFixed(Math.min(3, dec)) : String(Math.round(n));
-            inp.dispatchEvent(new Event('input', { bubbles: true }));
-          }, { passive: false }); }
-        else if (kind === 'color') { inp = h('input', { type: 'color', value: /^#[0-9a-f]{6}$/i.test(cur) ? cur : '#000000', style: { width: '48px', padding: 0 } }); inp.oninput = () => setP(k, inp.value); }
-        else if (kind === 'bool') { const c = h('input', { type: 'checkbox', checked: !!cur }); c.onchange = () => setP(k, c.checked); return h('label', { class: 'check' }, c, label); }
-        else if (kind === 'select') { inp = h('select', {}, Object.entries(opts || {}).map(([v, t]) => h('option', { value: v, selected: v === cur }, t))); inp.onchange = () => setP(k, inp.value); }
+      function pickPort(ports, ev) { return new Promise(res => { const menu = h('div', { class: 'cmp-menu', style: { left: ev.clientX + 'px', top: ev.clientY + 'px' } }, h('div', { class: 'hint' }, '어느 칸에 이을까요?'),
+        ports.map(q => h('button', { class: 'btn xs', onclick: () => { close(); res(q.k); } }, q.label || q.k)), h('button', { class: 'btn xs', onclick: () => { close(); res(null); } }, '취소'));
+        const close = () => { menu.remove(); removeEventListener('pointerdown', away, true); }; const away = e2 => { if (!menu.contains(e2.target)) { close(); res(null); } };
+        document.body.append(menu); setTimeout(() => addEventListener('pointerdown', away, true), 0); }); }
+      addEventListener('pointermove', onMove); addEventListener('pointerup', onUp);
+      // ---- 키보드
+      const delSel = () => { const ids = st.sel.filter(id => { const n = nodeOf(id); return n && n.type !== 'out'; }); if (!ids.length) return; st.sel = []; edit(ids.length > 1 ? `노드 ${ids.length}개 삭제` : '노드 삭제', g => { g.nodes = g.nodes.filter(x => !ids.includes(x.id)); g.links = g.links.filter(l => !ids.includes(l.from) && !ids.includes(l.to)); }); };
+      const subgraph = ids => { const nodes = gr.nodes.filter(n => ids.includes(n.id) && n.type !== 'out').map(n => PDM.clone(n)); const s = new Set(nodes.map(n => n.id)); return { nodes, links: gr.links.filter(l => s.has(l.from) && s.has(l.to)).map(l => PDM.clone(l)) }; };
+      /** 노드 묶음 넣기 (붙여넣기 · 조각 · 복제) — 새 id, 안쪽 연결 유지, (dx,dy) 만큼 옮김 */
+      const insert = (pk, dx, dy, label) => { if (!pk || !pk.nodes || !pk.nodes.length) return; const map = {}; const nodes = pk.nodes.map(n => { const id = nid(); map[n.id] = id; return Object.assign(PDM.clone(n), { id, x: Math.max(0, (n.x || 0) + dx), y: Math.max(0, (n.y || 0) + dy) }); });
+        const links = (pk.links || []).filter(l => map[l.from] && map[l.to]).map(l => ({ from: map[l.from], to: map[l.to], port: l.port }));
+        st.sel = nodes.map(n => n.id); edit(label || '노드 붙여넣기', g => { g.nodes.push(...nodes); g.links.push(...links); }); };
+      const dupSel = () => insert(subgraph(st.sel), 30, 30, '노드 복제');
+      ctx.copy = () => { if (!st.sel.length) return false; const sg = subgraph(st.sel); if (!sg.nodes.length) return false; PDM.clip.set('compose-nodes', sg, `노드 ${sg.nodes.length}개`); return true; };
+      ctx.cut = () => { if (ctx.copy() === false) return false; delSel(); return true; };
+      ctx.paste = c => { if (!c || c.kind !== 'compose-nodes') return false; const r = scroll.getBoundingClientRect(), x0 = Math.min(...c.payload.nodes.map(n => n.x || 0)), y0 = Math.min(...c.payload.nodes.map(n => n.y || 0));
+        insert(c.payload, scroll.scrollLeft / st.gz + 40 - x0, scroll.scrollTop / st.gz + 40 - y0); void r; return true; };
+      const onKey = e => { if (!area.isConnected || document.querySelector('.modal-bg')) return; if (/INPUT|TEXTAREA|SELECT/.test((document.activeElement || {}).tagName || '')) return;
+        if (e.key === ' ') { spaceDown = e.type === 'keydown'; if (spaceDown && scroll.matches(':hover')) e.preventDefault(); return; }
+        if (e.type !== 'keydown') return;
+        if (e.key === 'Delete' || e.key === 'Backspace') { if (!st.sel.length) return; e.preventDefault(); delSel(); }
+        else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') { e.preventDefault(); dupSel(); }
+        else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && scroll.matches(':hover')) { e.preventDefault(); selectOnly(gr.nodes.map(n => n.id)); }
+        else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'f' && scroll.matches(':hover')) { e.preventDefault(); fit(); }
+        else if (st.sel.length && /^Arrow/.test(e.key)) { e.preventDefault(); const s = e.shiftKey ? 10 : 1, dx = e.key === 'ArrowLeft' ? -s : e.key === 'ArrowRight' ? s : 0, dy = e.key === 'ArrowUp' ? -s : e.key === 'ArrowDown' ? s : 0;
+          edit('노드 이동', g => { for (const id of st.sel) { const n = g.nodes.find(x => x.id === id); if (n) { n.x = Math.max(0, (n.x || 0) + dx); n.y = Math.max(0, (n.y || 0) + dy); } } }); } };
+      addEventListener('keydown', onKey); addEventListener('keyup', onKey);
+      // ---- 정렬
+      const align = how => { const ids = st.sel.filter(id => nodeOf(id)); if (ids.length < 2) return; const ns = ids.map(nodeOf);
+        edit('노드 정렬', g => { const gn = ids.map(id => g.nodes.find(x => x.id === id)), xs = gn.map(n => n.x || 0), ys = gn.map(n => n.y || 0);
+          if (how === 'left') gn.forEach(n => { n.x = Math.min(...xs); }); else if (how === 'top') gn.forEach(n => { n.y = Math.min(...ys); });
+          else if (how === 'hcenter') { const m = Math.round(xs.reduce((a, b) => a + b, 0) / xs.length); gn.forEach(n => { n.x = m; }); }
+          else if (how === 'vcenter') { const m = Math.round(ys.reduce((a, b) => a + b, 0) / ys.length); gn.forEach(n => { n.y = m; }); }
+          else if (how === 'hdist') { const s = gn.slice().sort((a, b) => a.x - b.x), x0 = s[0].x, x1 = s[s.length - 1].x; s.forEach((n, i) => { n.x = Math.round(x0 + (x1 - x0) * i / (s.length - 1)); }); }
+          else if (how === 'vdist') { const s = gn.slice().sort((a, b) => a.y - b.y), y0 = s[0].y, y1 = s[s.length - 1].y; s.forEach((n, i) => { n.y = Math.round(y0 + (y1 - y0) * i / (s.length - 1)); }); } });
+        void ns; };
+      /** 정리: 실행 순서의 깊이로 열을 나눠 놓음 */
+      const tidy = () => { const depth = {}; for (const id of analysis.order) depth[id] = Math.max(0, ...(analysis.up[id] || []).map(u => (depth[u.from] || 0) + 1));
+        edit('노드 정리', g => { const rows = {}; for (const n of g.nodes) { const d = depth[n.id] || 0; rows[d] = (rows[d] || 0); n.x = 20 + d * (NW + 70); n.y = 20 + rows[d] * 150; rows[d]++; } }); };
+
+      // ================= 계산 · 미리보기
+      const big = h('canvas', { class: 'cmp-big' }), info = h('div', { class: 'hint cmp-info' }), status = h('div', { class: 'cmp-status' }), prevC = h('canvas', { class: 'cmp-big' });
+      let token = 0, lastOutBuf = null, prevOutBuf = null, playTimer = 0, busy = false, stopReq = false;
+      const setStatus = (kind, txt) => { status.className = 'cmp-status ' + kind; status.textContent = txt; };
+      const drawBig = (cv, buf) => { const z = Math.max(1, st.zoom | 0), rep = st.tile ? 3 : 1; cv.width = buf.w * z * rep; cv.height = buf.h * z * rep; const g = cv.getContext('2d'); g.imageSmoothingEnabled = false;
+        const bg = st.bg; cv.className = 'cmp-big' + (bg === 'checker' ? ' checker' : ''); if (bg !== 'checker') { g.fillStyle = bg === 'black' ? '#000' : bg === 'white' ? '#fff' : bg === 'gray' ? '#808080' : '#000'; g.fillRect(0, 0, cv.width, cv.height); }
+        const c = toCanvas(buf); for (let j = 0; j < rep; j++) for (let i = 0; i < rep; i++) g.drawImage(c, i * buf.w * z, j * buf.h * z, buf.w * z, buf.h * z); };
+      async function recompute(force) {
+        if (!st.auto && !force) { setStatus('idle', '자동 계산 꺼짐 — ▶ 계산 을 누르세요'); return; }
+        const my = ++token, g2 = cur(); if (!g2) return; stopReq = false; busy = true;
+        const nf = Math.max(1, g2.frames | 0 || 1); if (st.frame >= nf) st.frame = 0;
+        setStatus('busy', '계산 중…');
+        let res;
+        try { res = await C.evaluate(g2, { frame: st.frame, cache: cacheOf(g2.id), host, all: true, cancelled: () => stopReq || my !== token }); }
+        catch (e) { busy = false; setStatus('bad', '계산 실패: ' + (e.message || e)); return; }
+        busy = false;
+        if (my !== token || !area.isConnected) return;
+        if (stopReq) { setStatus('idle', '멈춤'); return; }
+        lastRes = res; analysis = res.analysis;
+        if (lastOutBuf && (!prevOutBuf || !sameBuf(prevOutBuf, lastOutBuf))) prevOutBuf = lastOutBuf;
+        lastOutBuf = res.out;
+        // 노드 상태 · 썸네일 · 값
+        for (const n of g2.nodes) { const el = els[n.id]; if (!el) continue; const s = res.status[n.id], er = res.errors[n.id], wn = res.warns[n.id];
+          el.classList.toggle('err', s === 'error' || !!(er && er.length)); el.classList.toggle('blocked', s === 'blocked'); el.classList.toggle('warn', !!(wn && wn.length) && !(er && er.length));
+          const dot = el.querySelector('[data-dot]'); if (dot) { dot.className = 'cmp-dot ' + (s || 'skip'); dot.title = s === 'cached' ? '캐시 (다시 계산하지 않음)' : s === 'ok' ? '계산함' : s === 'error' ? '실패' : s === 'blocked' ? '입력이 실패해서 건너뜀' : '쓰지 않음'; }
+          el.title = [(TYPES[n.type] || {}).desc || '', ...(er || []).map(x => '⛔ ' + x), ...(wn || []).map(x => '⚠ ' + x)].filter(Boolean).join('\n');
+          const v = res.values[n.id];
+          if (thumbs[n.id]) { const g = thumbs[n.id].getContext('2d'); g.imageSmoothingEnabled = false; g.clearRect(0, 0, THUMB, THUMB); if (C.isImg(v)) { const k = Math.min(THUMB / v.w, THUMB / v.h), w = Math.max(1, Math.round(v.w * k)), hh = Math.max(1, Math.round(v.h * k)); g.drawImage(toCanvas(v), (THUMB - w) / 2, (THUMB - hh) / 2, w, hh); } }
+          if (vals[n.id]) { vals[n.id].textContent = v === undefined || v === null ? '—' : fmtVal(v); if (typeof v === 'string' && /^#/.test(v)) vals[n.id].style.boxShadow = `inset 18px 0 0 ${v}`; } }
+        const ord = {}; res.order.forEach((id, i) => { ord[id] = i + 1; }); for (const [id, b] of Object.entries(badges)) b.textContent = '#' + (ord[id] || '?');
+        drawLinks();
+        drawPreview();
+        const nErr = Object.values(res.errors).reduce((a, x) => a + x.length, 0), nWarn = Object.values(res.warns).reduce((a, x) => a + x.length, 0) + Object.keys(res.linkErrors).length;
+        setStatus(nErr ? 'bad' : nWarn ? 'warn' : 'good', `${nErr ? `실패 ${nErr}` : '성공'}${nWarn ? ` · 알림 ${nWarn}` : ''} · 계산 ${res.stats.ran.length} · 캐시 ${res.stats.cached.length} · ${res.stats.ms}ms`);
+        drawProblems();
+      }
+      const sameBuf = (a, b) => a.w === b.w && a.h === b.h && a.d.length === b.d.length && a.d.every((v, i) => v === b.d[i]);
+      function drawPreview() {
+        if (!lastRes) return; const g2 = cur(); const nf = Math.max(1, g2.frames | 0 || 1), sel1 = st.sel.length === 1 ? st.sel[0] : null, sv = sel1 && lastRes.values[sel1];
+        const show = C.isImg(sv) ? sv : lastRes.out;
+        drawBig(big, show);
+        prevC.style.display = st.compare && prevOutBuf && !C.isImg(sv) ? '' : 'none'; if (st.compare && prevOutBuf && !C.isImg(sv)) drawBig(prevC, prevOutBuf);
+        const sn = sel1 && nodeOf(sel1);
+        info.textContent = `${sn && TYPES[sn.type] ? '고른 노드: ' + TYPES[sn.type].name + (C.isImg(sv) ? '' : ' (그림이 아님 — 결과를 보여 줌)') : '결과 (출력 노드)'} · ${show.w}×${show.h} px · 프레임 ${st.frame + 1}/${nf} · ${g2.fps || 8} fps` + (st.tile ? ' · 3×3 으로 이어 붙여 봄' : '') + (st.compare && prevOutBuf ? ' · 왼쪽: 지금 / 오른쪽: 바로 전' : '');
+      }
+      const problems = h('div', { class: 'cmp-problems' });
+      function drawProblems() {
+        problems.innerHTML = ''; if (!lastRes) return; const rows = [];
+        for (const [id, l] of Object.entries(lastRes.errors)) l.forEach(m => rows.push(['bad', id, m]));
+        for (const [id, l] of Object.entries(lastRes.warns)) l.forEach(m => rows.push(['warn', id, m]));
+        Object.entries(lastRes.linkErrors).forEach(([i, m]) => { const l = gr.links[i]; if (l && !rows.some(r => r[2] === m)) rows.push(['warn', l.to, '연결: ' + m]); });
+        if (!rows.length) return;
+        problems.append(h('b', {}, `문제 ${rows.length}`), ...rows.slice(0, 30).map(([k, id, m]) => { const n = nodeOf(id), T = n && TYPES[n.type];
+          return h('div', { class: 'cmp-prob ' + k }, h('a', { href: '#', onclick: e => { e.preventDefault(); if (n) { selectOnly([id]); const el = els[id]; if (el) el.scrollIntoView({ block: 'center', inline: 'center' }); } } }, id === '_graph' ? '그래프' : (T ? T.name : n ? n.type : id)), ' — ' + m); }));
+      }
+      const scheduleRecompute = (() => { let t = 0; return () => { clearTimeout(t); t = setTimeout(() => recompute(), 60); }; })();
+      function scheduleAutosave() { if (!LS.get('autosave', false)) return; clearTimeout(autosaveTimer); autosaveTimer = setTimeout(async () => { try { await store.save(); PDM.log && PDM.log('노드 합성기: 자동 저장 (프로젝트)', 'ok'); } catch (e) { toast('자동 저장 실패: ' + (e.message || e), 'bad'); } }, 4000); }
+
+      // ================= 오른쪽: 미리보기 · 값 · 저장 · 내보내기
+      const nFrames = () => Math.max(1, (cur() || gr).frames | 0 || 1);
+      const setPlay = on => { st.play = on; if (playTimer) { clearInterval(playTimer); playTimer = 0; }
+        if (on && nFrames() > 1) playTimer = setInterval(() => { if (!area.isConnected) { clearInterval(playTimer); return; } if (busy) return; st.frame = (st.frame + 1) % nFrames(); if (frameIn) frameIn.value = st.frame; recompute(true); }, 1000 / Math.max(1, gr.fps | 0 || 8)); };
+      let frameIn = null;
+      const side = h('div', { class: 'cmp-side' + (st.right ? '' : ' closed') });
+      const setP = (k, v) => { const id = st.sel[0]; edit('노드 값', g => { const n = g.nodes.find(x => x.id === id); if (n) { n.p = n.p || {}; n.p[k] = v; } }, true); scheduleRecompute(); };
+      function paramEl(sel, [k, label, kind, def, opts]) {
+        const cur0 = sel.p && sel.p[k] !== undefined ? sel.p[k] : def; let inp;
+        const lk = gr.links.find(l => l.to === sel.id && l.port === 'p:' + k);
+        if (lk) { const src = nodeOf(lk.from), v = lastRes && lastRes.values[lk.from];
+          return PDM.ui.field(label, h('div', { class: 'hstack gap-2' }, h('span', { class: 'badge info' }, '⟵ ' + (src && TYPES[src.type] ? TYPES[src.type].name : lk.from) + (v !== undefined && v !== null ? ' = ' + fmtVal(v) : '')),
+            h('button', { class: 'btn xs', title: '연결을 끊고 직접 값을 씀', onclick: () => edit('연결 끊기', g => { g.links = g.links.filter(l => !(l.to === sel.id && l.port === 'p:' + k)); }) }, '끊기'))); }
+        if (kind === 'num') { inp = h('input', { type: 'text', value: cur0, class: 'mono', title: '숫자 또는 식 — t(0~1 한 바퀴) · frame · frames · pi · sin() cos() abs() floor() min() max() rand(n). 예: t*360 · sin(t*2*pi)*3 · 마우스 휠 = ±1 (Shift ±10 · Alt ±0.1)' });
+          inp.oninput = () => { const v = inp.value.trim(), num = /^-?\d*\.?\d+$/.test(v); const ok = v !== '' && (num || C.exprOk(v)); inp.style.outline = ok ? '' : '1px solid var(--bad)'; inp.title = ok ? inp.title : '쓸 수 없는 식 — 정해진 이름(t frame frames pi sin cos abs floor min max rand)과 숫자 · 기호만'; if (ok) setP(k, num ? parseFloat(v) : v); };
+          inp.addEventListener('wheel', e => { const v = inp.value.trim(); if (e.ctrlKey || (v !== '' && !/^-?\d*\.?\d+$/.test(v))) return; e.preventDefault();
+            const step = e.altKey ? 0.1 : e.shiftKey ? 10 : 1, dec = e.altKey || /\.\d/.test(v) ? Math.max(1, (v.split('.')[1] || '').length) : 0, n = (parseFloat(v) || 0) + (e.deltaY < 0 ? step : -step);
+            inp.value = dec ? n.toFixed(Math.min(3, dec)) : String(Math.round(n)); inp.dispatchEvent(new Event('input', { bubbles: true })); }, { passive: false }); }
+        else if (kind === 'color') { inp = h('input', { type: 'color', value: /^#[0-9a-f]{6}$/i.test(cur0) ? cur0 : '#000000', style: { width: '48px', padding: 0 } }); inp.oninput = () => setP(k, inp.value); }
+        else if (kind === 'bool') { const c = h('input', { type: 'checkbox', checked: cur0 === true || cur0 === 'true' }); c.onchange = () => setP(k, c.checked); return h('label', { class: 'check' }, c, label); }
+        else if (kind === 'select') { inp = h('select', {}, Object.entries(opts || {}).map(([v, t]) => h('option', { value: v, selected: v === cur0 }, t))); inp.onchange = () => setP(k, inp.value); }
+        else if (kind === 'colors') { const t = h('input', { type: 'text', value: cur0 || '', class: 'mono' }), sw = h('div', { class: 'cmp-swatches' });
+          const drawSw = () => { sw.innerHTML = ''; C.colorList(t.value, []).forEach(cc => sw.append(h('span', { style: { background: C.hex(cc) } }))); }; drawSw();
+          t.oninput = () => { drawSw(); setP(k, t.value); }; inp = h('div', {}, t, sw); }
         else if (kind === 'effect') { const fl = (store.get('effects') || {}).list || [];
-          const s2 = h('select', {}, h('option', { value: '' }, fl.length ? '(고르기)' : '(만든 이펙트가 없습니다)'), fl.map(x => h('option', { value: x.id, selected: x.id === cur }, x.name || x.id))); s2.onchange = () => { setP(k, s2.value); ctx.refresh(); };
-          inp = h('div', { class: 'flex gap-2' }, s2, cur ? h('button', { class: 'btn sm', title: '이펙트 편집기에서 열기', onclick: e => { e.preventDefault(); if (PDM.effects && PDM.effects.ops) PDM.effects.ops.show(cur); } }, '열기') : null); }
-        else if (kind === 'image') { const t = h('input', { type: 'text', value: cur || '', placeholder: 'assets/… 또는 game:sprites/…' }); t.onchange = () => setP(k, t.value.trim());
+          const s2 = h('select', {}, h('option', { value: '' }, fl.length ? '(고르기)' : '(만든 이펙트가 없습니다)'), fl.map(x => h('option', { value: x.id, selected: x.id === cur0 }, x.name || x.id))); s2.onchange = () => { setP(k, s2.value); ctx.refresh(); };
+          inp = h('div', { class: 'flex gap-2' }, s2, cur0 ? h('button', { class: 'btn sm', title: '이펙트 편집기에서 열기', onclick: e => { e.preventDefault(); if (PDM.effects && PDM.effects.ops) PDM.effects.ops.show(cur0); } }, '열기') : null); }
+        else if (kind === 'image') { const t = h('input', { type: 'text', value: cur0 || '', placeholder: 'assets/… 또는 game:sprites/…' }); t.onchange = () => setP(k, t.value.trim());
           inp = h('div', { class: 'imgpick' }, t, h('button', { class: 'btn sm', onclick: async e => { e.preventDefault(); const r = await PDM.ui.pickImage('sprites'); if (r) { t.value = r; setP(k, r); } } }, '찾기…')); }
-        else if (kind === 'paint') { inp = h('div', {}, h('code', { class: 'fs-xs' }, cur || '(아직 안 그림)'), h('div', { class: 'mt-2' }, h('button', { class: 'btn sm pri', onclick: async e => { e.preventDefault();
-          const rel = cur || `assets/compose/${gr.id}_${sel.id}.png`; const out = await PDM.editPixelsModal('그리기 — ' + gr.name, rel, gr.w, gr.h); if (out) { PDM.assets.invalidate(out); setP(k, out); ctx.refresh(); } } }, '✎ 그리기…'))); }
-        else { inp = h('input', { type: 'text', value: cur ?? '' }); inp.onchange = () => setP(k, inp.value); }
-        return PDM.ui.field(label, inp); };
-      const cats = {}; Object.entries(TYPES).forEach(([id, T]) => { if (id !== 'out') (cats[T.cat] = cats[T.cat] || []).push([id, T]); });
-      const addNode = (type, e) => { const sx = scroll.scrollLeft, sy = scroll.scrollTop, id = nid(); st.sel = id;
-        edit('노드 추가', g => { g.nodes.push({ id, type, x: Math.round((sx + 40 + Math.random() * 60) / 10) * 10, y: Math.round((sy + 40 + Math.random() * 60) / 10) * 10, p: {} }); }); };
-      const outPath = () => gr.out || `assets/compose/${gr.id}.png`;
-      const nFrames = () => Math.max(1, gr.frames | 0 || 1);
-      const write = async (rel, canvasOrUrl) => { await pdm.writeDataURL(store.abs(rel), typeof canvasOrUrl === 'string' ? canvasOrUrl : canvasOrUrl.toDataURL('image/png')); PDM.assets.invalidate(rel); };
-      /** 저장: 프레임이 하나면 그림 한 장, 여럿이면 시트 (가로로 이어 붙임 · 줄 바꿈은 "시트 한 줄 칸 수"). 저장한 경로를 돌려줌 */
-      const savePng = async () => { const rel = outPath();
-        try { const cur = (store.get(K).list || [])[idx]; const frames = await PDM.compose.evaluateAll(cur); const img = frames.length > 1 ? PDM.compose.toSheet(frames, cur.cols | 0) : frames[0];
-          await write(rel, img); if (!gr.out) edit('저장 경로', g => { g.out = rel; }, true);
-          syncEffects(rel, cur, frames.length); syncFilters(rel, cur, frames.length);
-          PDM.log(`노드 합성기: 저장 ${rel}` + (frames.length > 1 ? ` (시트 ${frames.length}프레임 · 한 칸 ${cur.w}×${cur.h})` : ''), 'ok'); toast('저장했습니다: ' + rel); return rel; }
+        else if (kind === 'paint') { inp = h('div', {}, h('code', { class: 'fs-xs' }, cur0 || '(아직 안 그림)'), h('div', { class: 'mt-2' }, h('button', { class: 'btn sm pri', onclick: async e => { e.preventDefault();
+          const rel = cur0 || `assets/compose/${gr.id}_${sel.id}.png`; const out = await PDM.editPixelsModal('그리기 — ' + gr.name, rel, gr.w, gr.h); if (out) { PDM.assets.invalidate(out); setP(k, out); ctx.refresh(); } } }, '✎ 그리기…'))); }
+        else { inp = h('input', { type: 'text', value: cur0 ?? '' }); inp.onchange = () => setP(k, inp.value); }
+        return PDM.ui.field(label, inp);
+      }
+      const outPath = () => (cur() || gr).out || `assets/compose/${gr.id}.png`;
+      /** 덮어쓰기 확인: 이 그래프가 만든 적 없는 파일이 이미 있으면 쓰는 곳과 함께 묻기 */
+      async function confirmWrite(rel) {
+        const probs = C.checkOutPath(rel); if (probs.length) { toast('저장 경로 문제: ' + probs.join(' · '), 'bad'); return false; }
+        let exists = false; try { exists = await pdm.exists(store.abs(rel)); } catch (_) { exists = false; }
+        const mine = (data().written || {})[rel] === gr.id;
+        if (exists && !mine) {
+          const users = store.keys().filter(k => k !== K && JSON.stringify(store.get(k) || '').includes(rel));
+          const ok = await PDM.ui.confirm(`「${rel}」 파일이 이미 있습니다. 이 그래프가 만든 파일이 아닙니다 — 덮어쓸까요?` + (users.length ? `\n\n이 파일을 쓰는 곳: ${users.slice(0, 8).join(', ')}${users.length > 8 ? ' …' : ''}` : '') + '\n\n덮어쓰지 않으려면 "저장할 파일" 을 바꾸세요.');
+          if (!ok) return false;
+        }
+        return true;
+      }
+      const markWritten = rel => store.edit(K, '저장 기록', r => { r.written = Object.assign({}, r.written, { [rel]: gr.id }); }, { silent: true });
+      async function framesNow() { const g2 = cur(); const r = await C.evaluateFrames(g2, { cache: cacheOf(g2.id), host }); return r; }
+      /** 저장: 프레임이 하나면 그림 한 장, 여럿이면 시트 */
+      const savePng = async () => { const rel = outPath(); if (!(await confirmWrite(rel))) return null;
+        try { const g2 = cur(); const r = await framesNow(); const chk = C.checkExport(g2, r.frames); if (chk.probs.length) { toast('내보낼 수 없음: ' + chk.probs.join(' · '), 'bad'); return null; }
+          const img = r.frames.length > 1 ? C.sheet(r.frames, g2.cols | 0) : r.frames[0];
+          await write(rel, toCanvas(img)); markWritten(rel); if (!gr.out) edit('저장 경로', g => { g.out = rel; }, true);
+          syncEffects(rel, g2, r.frames.length); syncFilters(rel, g2, r.frames.length);
+          const nErr = Object.keys(r.errors).length;
+          PDM.log(`노드 합성기: 저장 ${rel} (${img.w}×${img.h}` + (r.frames.length > 1 ? ` · 시트 ${r.frames.length}프레임 · 한 칸 ${g2.w}×${g2.h}` : '') + `${chk.notes.length ? ' · ' + chk.notes.join(' · ') : ''})` + (nErr ? ` — 실패한 노드 ${nErr}개가 있어 그 부분은 비었음` : ''), nErr ? 'warn' : 'ok');
+          toast('저장했습니다: ' + rel); return rel; }
         catch (er) { toast('저장 실패: ' + (er.message || er), 'bad'); return null; } };
-      /** 이 파일을 알갱이 그림으로 쓰는 이펙트 이미터의 프레임 설정을 지금 그림에 맞춤 */
+      const saveSeq = async () => { const g2 = cur(), base = outPath().replace(/\.png$/i, ''), name = base.split('/').pop(); const r = await framesNow();
+        const files = r.frames.map((f, i) => `${base}_frames/${name}_${String(i).padStart(3, '0')}.png`);
+        for (const f of files) { const p = C.checkOutPath(f); if (p.length) { toast('저장 경로 문제: ' + p.join(' · '), 'bad'); return; } }
+        let exists = 0; for (const f of files) { try { if (await pdm.exists(store.abs(f)) && (data().written || {})[f] !== gr.id) exists++; } catch (_) { /* 없음 */ } }
+        if (exists && !(await PDM.ui.confirm(`같은 이름의 파일 ${exists}개가 이미 있습니다 (이 그래프가 만든 것이 아님). 덮어쓸까요?`))) return;
+        try { await pdm.mkdir(store.abs(`${base}_frames`)); } catch (_) { /* 이미 있음 */ }
+        for (let i = 0; i < r.frames.length; i++) await write(files[i], toCanvas(r.frames[i]));
+        store.edit(K, '저장 기록', d => { d.written = Object.assign({}, d.written, Object.fromEntries(files.map(f => [f, gr.id]))); }, { silent: true });
+        toast(`PNG 시퀀스 ${files.length}장: ${base}_frames/`); PDM.log(`노드 합성기: PNG 시퀀스 ${files.length}장 (${g2.w}×${g2.h}) → ${base}_frames/`, 'ok'); };
+      const saveVariants = async () => { const g2 = cur(), nI = h('input', { type: 'number', value: 8, min: 2, max: 64, style: { width: '80px' } }), cI = h('input', { type: 'number', value: 0, min: 0, max: 64, style: { width: '80px' } });
+        const ok = await PDM.ui.modal('변형 시트로 내보내기', h('div', { style: { minWidth: '340px' } }, PDM.ui.row(PDM.ui.field('변형 수', nI), PDM.ui.field('한 줄 칸 수 (0 = 한 줄)', cI)),
+          h('p', { class: 'hint' }, '씨앗이 있는 노드(노이즈 · 무늬 · 흩뿌리기 · 파티클 · 난수 …)의 씨앗을 변형마다 바꿔 첫 프레임을 한 칸씩 늘어놓습니다 — 타일 변형 · 랜덤 배치용 오브젝트. 같은 그래프 · 같은 변형 수면 늘 같은 결과입니다.')), [['취소', false], ['내보내기', true, 'pri']]);
+        if (!ok) return; const n = clamp(+nI.value | 0, 2, 64), rel = outPath().replace(/\.png$/i, '') + '_variants.png'; if (!(await confirmWrite(rel))) return;
+        const frames = []; for (let v = 0; v < n; v++) frames.push((await C.evaluate(g2, { frame: 0, variant: v, cache: cacheOf(g2.id), host })).out);
+        await write(rel, toCanvas(C.sheet(frames, +cI.value | 0))); markWritten(rel); toast(`변형 시트 ${n}칸: ${rel}`); PDM.log(`노드 합성기: 변형 시트 ${n}칸 (한 칸 ${g2.w}×${g2.h}) → ${rel}`, 'ok'); };
+      const saveApng = async () => { if (!PDM.textfx || !PDM.textfx.encodeApng) { toast('APNG 만들기 기능을 찾지 못했습니다', 'bad'); return; }
+        const rel = outPath().replace(/\.png$/i, '') + '_anim.png'; if (!(await confirmWrite(rel))) return;
+        try { const g2 = cur(), r = await framesNow(), bytes = await PDM.textfx.encodeApng(r.frames.map(toCanvas), Math.max(1, g2.fps | 0 || 8), 0); let bin = ''; const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); for (let k = 0; k < u.length; k += 8192) bin += String.fromCharCode.apply(null, u.subarray(k, k + 8192));
+          await write(rel, 'data:image/png;base64,' + btoa(bin)); markWritten(rel); toast('APNG 저장: ' + rel); PDM.log('노드 합성기: APNG ' + rel, 'ok'); }
+        catch (er) { toast('APNG 저장 실패: ' + (er.message || er), 'bad'); } };
+      // ---- 다른 편집기에 바로 넣기 (12차와 같음)
       const fxSprite = (old, rel, g, n) => Object.assign({ fps: 10 }, old || {}, { png: rel, fw: n > 1 ? g.w : 0, fh: n > 1 ? g.h : 0, frames: n > 1 ? `0-${n - 1}` : '', fps: Math.max(1, g.fps | 0 || 8), anim: n > 1 ? (old && old.anim && old.anim !== 'none' ? old.anim : 'life') : 'none' });
       const syncEffects = (rel, g, n) => { if (PDM.effects && PDM.effects.invalidate) PDM.effects.invalidate(rel);
         const d = store.get('effects'); if (!d || !(d.list || []).some(f => (f.emitters || []).some(e => (e.sprite || {}).png === rel))) return;
-        store.edit('effects', '알갱이 그림 맞추기 (노드 합성기)', r => r.list.forEach(f => (f.emitters || []).forEach(e => { const o = e.sprite || {}; if (o.png === rel && (n > 1 || (+o.fw === g.w && +o.fh === g.h))) e.sprite = fxSprite(o, rel, g, n); })), { silent: true }); };   // 한 장짜리 그래프(시트 전체를 고치는 경우)는 프레임 설정을 건드리지 않음
-      /** 이 파일을 그림 층으로 쓰는 화면 필터: 시트 프레임 설정을 지금 그림에 맞춤 */
+        store.edit('effects', '알갱이 그림 맞추기 (노드 합성기)', r => r.list.forEach(f => (f.emitters || []).forEach(e => { const o = e.sprite || {}; if (o.png === rel && (n > 1 || (+o.fw === g.w && +o.fh === g.h))) e.sprite = fxSprite(o, rel, g, n); })), { silent: true }); };
       const flLayer = (old, rel, g, n) => Object.assign({}, old, { png: rel, frames: n, fw: n > 1 ? g.w : 0, fps: Math.max(1, g.fps | 0 || 8) });
       const syncFilters = (rel, g, n) => { if (PDM.filters) PDM.filters.invalidate(rel);
         const d = store.get('filters'); if (!d || !(d.list || []).some(f => (f.layers || []).some(l => l.type === 'image' && l.png === rel))) return;
         store.edit('filters', '필터 그림 맞추기 (노드 합성기)', r => r.list.forEach(f => (f.layers || []).forEach((l, i) => { if (l.type === 'image' && l.png === rel && (n > 1 || (l.frames | 0) > 1)) f.layers[i] = flLayer(l, rel, g, n); })), { silent: true }); };
+      const pickFrom = async (title, opts2, extra) => { if (!opts2.length) { toast(title + ': 고를 것이 없습니다 — 먼저 만들어 주세요', 'bad'); return null; }
+        const sl = h('select', {}, opts2.map(([v, t]) => h('option', { value: v }, t))); const ok = await PDM.ui.modal(title, h('div', { style: { minWidth: '360px' } }, PDM.ui.field('어디에', sl), extra || null), [['취소', false], ['넣기', true, 'pri']]); return ok ? sl.value : null; };
       const toFilter = async () => { const fl = (store.get('filters') || {}).list || []; if (!fl.length) { toast('화면 필터가 없습니다 — 확장 기능 "화면 필터"에서 먼저 만들어 주세요', 'bad'); return; }
         const s1 = h('select', {}, fl.map(f => h('option', { value: f.id }, f.name || f.id))), s2 = h('select', {});
         const fill = () => { const f = fl.find(x => x.id === s1.value); s2.innerHTML = ''; s2.append(h('option', { value: -1 }, '새 그림 층으로 추가')); (f.layers || []).forEach((l, i) => { if (l.type === 'image') s2.append(h('option', { value: i }, `${i + 1}번 층의 그림 바꾸기`)); }); }; s1.onchange = fill; fill();
-        const pot = n => n > 0 && (n & (n - 1)) === 0;
-        const ok = await PDM.ui.modal('화면 필터의 그림 층으로 넣기', h('div', { style: { minWidth: '360px' } }, PDM.ui.field('필터', s1), PDM.ui.field('층', s2),
-          h('p', { class: 'hint' }, '저장한 뒤 이 그림을 필터의 그림 층으로 씁니다 — 화면 가득 반복해서 깔리므로 "이어 붙여 보기"로 가장자리가 이어지는지 확인하세요.' + (nFrames() > 1 ? ` 시트의 ${nFrames()}칸이 차례로 재생됩니다.` : '') + (pot(gr.w) && pot(gr.h) ? '' : ` 지금 크기 ${gr.w}×${gr.h} — 32 · 64 · 128 처럼 2의 거듭제곱이 아니면 일부 기기에서 반복이 깨질 수 있습니다.`))), [['취소', false], ['넣기', true, 'pri']]);
-        if (!ok) return; const rel = await savePng(); if (!rel) return; const fid = s1.value, li = +s2.value, cur = (store.get(K).list || [])[idx], n = Math.max(1, cur.frames | 0 || 1);
+        const ok = await PDM.ui.modal('화면 필터의 그림 층으로 넣기', h('div', { style: { minWidth: '360px' } }, PDM.ui.field('필터', s1), PDM.ui.field('층', s2), h('p', { class: 'hint' }, '저장한 뒤 이 그림을 필터의 그림 층으로 씁니다 — 화면 가득 반복해서 깔리므로 "이어 붙여 보기"로 가장자리가 이어지는지 확인하세요.')), [['취소', false], ['넣기', true, 'pri']]);
+        if (!ok) return; const rel = await savePng(); if (!rel) return; const fid = s1.value, li = +s2.value, g2 = cur(), n = nFrames();
         store.edit('filters', '필터 그림 (노드 합성기)', r => { const f = r.list.find(x => x.id === fid); if (!f) return; f.layers = f.layers || [];
-          if (li >= 0 && f.layers[li]) f.layers[li] = flLayer(f.layers[li], rel, cur, n); else f.layers.push(flLayer({ type: 'image', on: true, alpha: 50, blend: 'normal', scale: 1, vx: 0, vy: 0, jitter: 0 }, rel, cur, n)); });
+          if (li >= 0 && f.layers[li]) f.layers[li] = flLayer(f.layers[li], rel, g2, n); else f.layers.push(flLayer({ type: 'image', on: true, alpha: 50, blend: 'normal', scale: 1, vx: 0, vy: 0, jitter: 0 }, rel, g2, n)); });
         toast('화면 필터에 넣었습니다'); };
       const toEffect = async () => { const fl = (store.get('effects') || {}).list || []; if (!fl.length) { toast('이펙트가 없습니다 — "이펙트 · 파티클"에서 먼저 만들어 주세요', 'bad'); return; }
         const s1 = h('select', {}, fl.map(f => h('option', { value: f.id }, f.name || f.id))), s2 = h('select', {});
         const fill = () => { const f = fl.find(x => x.id === s1.value); s2.innerHTML = ''; (f.emitters || []).forEach((e, i) => s2.append(h('option', { value: i }, `${i + 1}. ${e.name || '이미터'}`))); }; s1.onchange = fill; fill();
-        const ok = await PDM.ui.modal('이펙트 알갱이 그림으로 넣기', h('div', { style: { minWidth: '360px' } }, PDM.ui.field('이펙트', s1), PDM.ui.field('이미터', s2),
-          h('p', { class: 'hint' }, `저장한 뒤 그 이미터의 알갱이 그림을 이 파일로 바꿉니다.` + (nFrames() > 1 ? ` 시트의 ${nFrames()}칸(${gr.w}×${gr.h})이 프레임이 되고, 알갱이 수명에 맞춰 재생됩니다.` : '') + ' 이후 여기서 다시 저장하면 이펙트에도 바로 반영됩니다. 알갱이 색을 이펙트에서 입히려면 흰색·회색으로 그리세요.')), [['취소', false], ['넣기', true, 'pri']]);
-        if (!ok) return; const rel = await savePng(); if (!rel) return; const fid = s1.value, ei = +s2.value, cur = (store.get(K).list || [])[idx], n = Math.max(1, cur.frames | 0 || 1);
-        store.edit('effects', '알갱이 그림 (노드 합성기)', r => { const f = r.list.find(x => x.id === fid), e = f && f.emitters[ei]; if (e) e.sprite = fxSprite(e.sprite, rel, cur, n); });
+        const ok = await PDM.ui.modal('이펙트 알갱이 그림으로 넣기', h('div', { style: { minWidth: '360px' } }, PDM.ui.field('이펙트', s1), PDM.ui.field('이미터', s2), h('p', { class: 'hint' }, '저장한 뒤 그 이미터의 알갱이 그림을 이 파일로 바꿉니다.' + (nFrames() > 1 ? ` 시트의 ${nFrames()}칸(${gr.w}×${gr.h})이 프레임이 됩니다.` : ''))), [['취소', false], ['넣기', true, 'pri']]);
+        if (!ok) return; const rel = await savePng(); if (!rel) return; const fid = s1.value, ei = +s2.value, g2 = cur(), n = nFrames();
+        store.edit('effects', '알갱이 그림 (노드 합성기)', r => { const f = r.list.find(x => x.id === fid), e = f && f.emitters[ei]; if (e) e.sprite = fxSprite(e.sprite, rel, g2, n); });
         toast('이펙트 알갱이 그림을 바꿨습니다'); };
-      const saveApng = async () => { if (!PDM.textfx || !PDM.textfx.encodeApng) { toast('APNG 만들기 기능을 찾지 못했습니다', 'bad'); return; }
-        try { const cur = (store.get(K).list || [])[idx], frames = await PDM.compose.evaluateAll(cur), rel = outPath().replace(/\.png$/i, '') + '_anim.png';
-          const bytes = await PDM.textfx.encodeApng(frames, Math.max(1, cur.fps | 0 || 8), 0); let bin = ''; const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); for (let k = 0; k < u.length; k += 8192) bin += String.fromCharCode.apply(null, u.subarray(k, k + 8192));
-          await write(rel, 'data:image/png;base64,' + btoa(bin)); toast('APNG 저장: ' + rel); PDM.log('노드 합성기: APNG ' + rel, 'ok'); }
-        catch (er) { toast('APNG 저장 실패: ' + (er.message || er), 'bad'); } };
-      // ---- 다른 편집기에 바로 넣기
-      const pickFrom = async (title, opts, extra) => { if (!opts.length) { toast(title + ': 고를 것이 없습니다 — 먼저 만들어 주세요', 'bad'); return null; }
-        const sl = h('select', {}, opts.map(([v, t]) => h('option', { value: v }, t))); const ok = await PDM.ui.modal(title, h('div', { style: { minWidth: '360px' } }, PDM.ui.field('어디에', sl), extra || null), [['취소', false], ['넣기', true, 'pri']]); return ok ? sl.value : null; };
       const toProp = async () => { const id = await pickFrom('오브젝트 그림으로 넣기', store.all('prop').map(x => [x.id, `${x.name || x.id} (${x.id})`]), h('p', { class: 'hint' }, `저장한 뒤 그 오브젝트의 그림을 이 파일로 바꾸고, 한 칸 크기를 ${gr.w}×${gr.h} 로 맞춥니다.` + (nFrames() > 1 ? ` 시트의 ${nFrames()}칸이 프레임이 됩니다.` : ''))); if (!id) return;
         const rel = await savePng(); if (!rel) return; store.edit('prop:' + id, '오브젝트 그림 (노드 합성기)', r => { r.sprite = Object.assign({}, r.sprite, { sheet: rel, frame: [gr.w, gr.h] }); }); toast('오브젝트 그림을 바꿨습니다'); };
       const toItem = async () => { const id = await pickFrom('아이템 그림으로 넣기', store.all('item').map(x => [x.id, `${x.name || x.id} (${x.id})`]), h('p', { class: 'hint' }, '저장한 뒤 그 아이템의 그림을 이 PNG 로 바꿉니다 (아이템 그림은 16×16 을 권장 · 첫 프레임만 씀).')); if (!id) return;
-        const cur = (store.get(K).list || [])[idx], first = await PDM.compose.evaluate(cur, {}, 0), rel = outPath().replace(/\.png$/i, '') + '_item.png';
-        try { await write(rel, first); } catch (er) { toast('저장 실패: ' + (er.message || er), 'bad'); return; }
+        const g2 = cur(), rel = outPath().replace(/\.png$/i, '') + '_item.png'; if (!(await confirmWrite(rel))) return;
+        try { await write(rel, await evaluate(g2, null, 0)); markWritten(rel); } catch (er) { toast('저장 실패: ' + (er.message || er), 'bad'); return; }
         store.edit('item:' + id, '아이템 그림 (노드 합성기)', r => { r.sprite = { png: rel }; }); toast('아이템 그림을 바꿨습니다'); };
       const toTiles = async () => { const themes = ((store.get('world') || {}).customThemes || []).filter(c => c.tiles); const xi = h('input', { type: 'number', value: 0, min: 0, max: 15, style: { width: '70px' } }), yi = h('input', { type: 'number', value: 0, min: 0, max: 15, style: { width: '70px' } });
         const id = await pickFrom('타일셋 칸에 넣기', themes.map(c => [c.id, c.name || c.id]), h('div', {}, PDM.ui.row(PDM.ui.field('칸 x (0~15)', xi), PDM.ui.field('칸 y (0~15)', yi)),
-          h('p', { class: 'hint' }, `사용자 테마의 타일셋(256×256, 16px 칸)에서 이 칸부터 그림을 그려 넣습니다. 지금 그림은 ${gr.w}×${gr.h} 이라 ${Math.ceil(gr.w / 16)}×${Math.ceil(gr.h / 16)}칸을 덮습니다 (첫 프레임). 되돌리려면 타일셋 편집에서 고치세요. 사용자 테마는 "맵 그림 (타일셋)"에서 만듭니다.`))); if (!id) return;
-        const th = themes.find(c => c.id === id), cur = (store.get(K).list || [])[idx];
-        try { const im = await PDM.assets.load(th.tiles), first = await PDM.compose.evaluate(cur, {}, 0), t = mk(im.width, im.height), g = cx(t); g.drawImage(im, 0, 0);
-          const tc = Math.max(1, Math.round(im.width / 16)), px = clamp(+xi.value | 0, 0, 15) * tc, py = clamp(+yi.value | 0, 0, 15) * tc; g.clearRect(px, py, first.width, first.height); g.drawImage(first, px, py);   // 큰 타일셋이면 한 칸 = tc px (그림을 그 크기로 만들면 세밀하게 들어감)
+          h('p', { class: 'hint' }, `사용자 테마의 타일셋(16px 칸)에서 이 칸부터 그림을 넣습니다. 지금 그림은 ${gr.w}×${gr.h} 이라 ${Math.ceil(gr.w / 16)}×${Math.ceil(gr.h / 16)}칸을 덮습니다 (첫 프레임). 사용자 테마는 "맵 그림 (타일셋)"에서 만듭니다.`))); if (!id) return;
+        const th = themes.find(c => c.id === id), g2 = cur();
+        try { const im = await PDM.assets.load(th.tiles), first = await evaluate(g2, null, 0), t = mk(im.width, im.height), g = cx(t); g.drawImage(im, 0, 0);
+          const tc = Math.max(1, Math.round(im.width / 16)), px = clamp(+xi.value | 0, 0, 15) * tc, py = clamp(+yi.value | 0, 0, 15) * tc; g.clearRect(px, py, first.width, first.height); g.drawImage(first, px, py);
           await write(th.tiles, t); toast(`「${th.name || th.id}」 타일셋에 넣었습니다`); PDM.log(`노드 합성기: 타일셋 ${th.tiles} 의 (${px / tc}, ${py / tc}) 칸에 넣음 (한 칸 ${tc}px)`, 'ok'); }
         catch (er) { toast('타일셋에 넣지 못했습니다: ' + (er.message || er), 'bad'); } };
-      // ---- 재생
-      const setPlay = on => { st.play = on; if (playTimer) { clearInterval(playTimer); playTimer = 0; }
-        if (on && nFrames() > 1) playTimer = setInterval(() => { if (!area.isConnected) { clearInterval(playTimer); return; } st.frame = (st.frame + 1) % nFrames(); if (frameIn) frameIn.value = st.frame; recompute(); }, 1000 / Math.max(1, gr.fps | 0 || 8)); };
-      let frameIn = null;
+
       const F = PDM.ui.F;
-      const side = h('div', { style: { width: '320px', flex: 'none', display: 'flex', flexDirection: 'column', gap: '8px' } },
-        h('div', { style: { border: '1px solid var(--line)', borderRadius: '8px', padding: '8px', background: 'var(--bg2)' } },
-          h('div', { style: { maxHeight: '300px', overflow: 'auto', textAlign: 'center' } }, big), info,
-          h('div', { class: 'hstack gap-4 wrap mt-2' },
-            (() => { const z = h('input', { type: 'range', min: 1, max: 12, value: st.zoom, style: { width: '90px' }, title: '확대' }); z.oninput = () => { st.zoom = +z.value; recompute(); }; return z; })(),
-            nFrames() > 1 ? h('button', { class: 'btn xs', onclick: e => { setPlay(!st.play); e.target.textContent = st.play ? '❚❚' : '▶'; } }, st.play ? '❚❚' : '▶') : null,
-            nFrames() > 1 ? (frameIn = (() => { const f = h('input', { type: 'range', min: 0, max: nFrames() - 1, value: st.frame, style: { width: '90px' }, title: '프레임' }); f.oninput = () => { st.frame = +f.value; recompute(); }; return f; })()) : null,
-            (() => { const c = h('input', { type: 'checkbox', checked: st.tile }); c.onchange = () => { st.tile = c.checked; recompute(); }; return h('label', { class: 'check', title: '배경 타일이 끊기지 않고 이어지는지 확인' }, c, '이어 붙여 보기'); })())),
-        sel ? h('div', { style: { border: '1px solid var(--line)', borderRadius: '8px', padding: '8px 10px', background: 'var(--bg2)' } },
-          h('div', { class: 'hstack mb-2' }, h('b', { class: 'grow' }, ST.name),
-            sel.type !== 'out' ? h('button', { class: 'btn xs', onclick: () => { const id = nid(); edit('노드 복제', g => { const n = g.nodes.find(x => x.id === st.sel); g.nodes.push(Object.assign(PDM.clone(n), { id, x: n.x + 20, y: n.y + 20 })); }); } }, '복제') : null,
-            sel.type !== 'out' ? h('button', { class: 'btn xs danger', onclick: () => { const id = st.sel; st.sel = null; edit('노드 삭제', g => { g.nodes = g.nodes.filter(x => x.id !== id); g.links = g.links.filter(l => l.from !== id && l.to !== id); }); } }, '삭제') : null),
-          ST.params.length ? ST.params.map(paramEl) : h('small', { class: 'hint' }, sel.type === 'out' ? '이 노드에 이어진 그림이 결과입니다.' : '정할 값이 없습니다.'))
-          : h('div', { class: 'hint', style: { padding: '4px 2px' } }, '노드를 누르면 값을 고칩니다. 노드를 끌어 옮기고, 선을 누르면 연결이 끊깁니다.'),
-        h('div', { style: { border: '1px solid var(--line)', borderRadius: '8px', padding: '8px 10px', background: 'var(--bg2)' } },
-          h('b', {}, '그림 설정 · 저장'),
-          PDM.ui.row(F.text(K, ['list', idx, 'name'], { label: '이름', rerender: true }), F.num(K, ['list', idx, 'w'], { label: '가로 (px)', int: true, min: 1, max: 1024, rerender: true }), F.num(K, ['list', idx, 'h'], { label: '세로 (px)', int: true, min: 1, max: 1024, rerender: true })),
-          PDM.ui.row(F.num(K, ['list', idx, 'frames'], { label: '프레임 수 (1 = 정지 그림)', int: true, min: 1, max: 64, def: 1, rerender: true }), F.num(K, ['list', idx, 'fps'], { label: '초당 프레임', int: true, min: 1, max: 60, def: 8, rerender: true }), F.num(K, ['list', idx, 'cols'], { label: '시트 한 줄 칸 수 (0 = 한 줄)', int: true, min: 0, max: 64, def: 0 })),
-          F.text(K, ['list', idx, 'out'], { label: '저장할 파일 (프로젝트 안)', placeholder: `assets/compose/${gr.id}.png` }),
-          h('div', { class: 'flex gap-3 wrap mt-3' },
-            h('button', { class: 'btn pri', onclick: savePng }, nFrames() > 1 ? '시트 PNG 로 저장' : 'PNG 로 저장'),
-            nFrames() > 1 ? h('button', { class: 'btn', title: '움직이는 그림 한 장 (미리 보기 · 공유용)', onclick: saveApng }, 'APNG 로 저장') : null,
-            h('button', { class: 'btn', title: '저장한 뒤 픽셀 편집기로 열어 손으로 다듬습니다', onclick: async () => { await savePng(); const o = await PDM.editPixelsModal('다듬기 — ' + gr.name, outPath(), gr.w, gr.h); if (o) PDM.assets.invalidate(o); } }, '저장하고 다듬기…')),
-          h('div', { class: 'fl mt-4' }, '다른 편집기에 바로 넣기'),
-          h('div', { class: 'flex gap-3 wrap m-0 mt-1 mb-3' }, h('button', { class: 'btn sm', onclick: toProp }, '📦 오브젝트 그림으로…'), h('button', { class: 'btn sm', onclick: toItem }, '🎁 아이템 그림으로…'), h('button', { class: 'btn sm', onclick: toTiles }, '▦ 타일셋 칸에…'), h('button', { class: 'btn sm', onclick: toEffect }, '🎇 이펙트 알갱이로…'), h('button', { class: 'btn sm', onclick: toFilter }, '🌧 화면 필터 층으로…')),
-          h('small', { class: 'hint' }, '저장한 PNG 는 캐릭터 · 오브젝트 · 아이템 그림, 타일셋, 일러스트의 "찾기…"에서 고를 수 있습니다. 그래프를 고친 뒤에는 다시 저장해야 그림이 바뀝니다.')));
-      const palette = h('div', { class: 'flex gap-5 items-start wrap m-0 mb-4' },
-        Object.entries(cats).map(([c, l]) => h('div', { style: { display: 'flex', gap: '3px', flexWrap: 'wrap', alignItems: 'center' } }, h('span', { class: 'fl', style: { marginRight: '2px' } }, c),
-          l.map(([id, T]) => h('button', { class: 'btn xs', title: T.name + ' 노드 추가', onclick: e => addNode(id, e) }, '+ ' + T.name)))));
-      recompute(); if (st.play) setPlay(true);
-      return h('div', { class: 'editor' }, h('h2', {}, '🧩 노드 합성기'), intro, ops.bar(gr), head, palette,
-        h('div', { class: 'flex gap-6 items-start' }, scroll, side));
+      function drawSide() {
+        side.innerHTML = '';
+        const sels = st.sel.map(nodeOf).filter(Boolean), sel = sels.length === 1 ? sels[0] : null, ST = sel && TYPES[sel.type];
+        const bgSel = h('select', { title: '미리보기 바탕', onchange: e => { st.bg = e.target.value; LS.set('bg', st.bg); drawPreview(); } }, [['checker', '체커'], ['black', '검정'], ['white', '흰색'], ['gray', '회색']].map(([v, t]) => h('option', { value: v, selected: st.bg === v }, t)));
+        side.append(
+          h('div', { class: 'cmp-card' },
+            h('div', { class: 'cmp-prev' }, big, prevC), info, status,
+            h('div', { class: 'hstack gap-3 wrap mt-2' },
+              (() => { const z = h('input', { type: 'range', min: 1, max: 16, value: st.zoom, style: { width: '80px' }, title: '확대 (픽셀 그대로)' }); z.oninput = () => { st.zoom = +z.value; drawPreview(); }; return z; })(), bgSel,
+              nFrames() > 1 ? h('button', { class: 'btn xs', title: '재생 · 멈춤', onclick: e => { setPlay(!st.play); e.target.textContent = st.play ? '❚❚' : '▶'; } }, st.play ? '❚❚' : '▶') : null,
+              nFrames() > 1 ? (frameIn = (() => { const f = h('input', { type: 'range', min: 0, max: nFrames() - 1, value: st.frame, style: { width: '80px' }, title: '프레임' }); f.oninput = () => { st.frame = +f.value; recompute(true); }; return f; })()) : null,
+              (() => { const c = h('input', { type: 'checkbox', checked: st.tile }); c.onchange = () => { st.tile = c.checked; drawPreview(); }; return h('label', { class: 'check', title: '타일이 끊기지 않고 이어지는지 확인' }, c, '3×3'); })(),
+              (() => { const c = h('input', { type: 'checkbox', checked: st.compare }); c.onchange = () => { st.compare = c.checked; drawPreview(); }; return h('label', { class: 'check', title: '바로 전 결과와 나란히' }, c, '이전과 비교'); })(),
+              h('button', { class: 'btn xs', title: '타일 이음매 검사 (맞닿는 가장자리 칸 차이 ÷ 안쪽 이웃 칸 차이 — 1 아래면 이어짐)', onclick: () => { if (!lastOutBuf) return; const s = C.seam(lastOutBuf), r = ((s.h + s.v) / 2) / Math.max(1e-6, s.inner); toast(`이음매 비율 ${r.toFixed(2)} — ${r <= 1.5 ? '이어 붙여도 거의 끊기지 않음' : '가장자리가 끊김 (이음매 없애기 노드 · 타일 옵션을 쓰세요)'}`, r <= 1.5 ? 'ok' : 'bad'); } }, '이음매 검사'))),
+          problems,
+          sels.length > 1 ? h('div', { class: 'cmp-card' }, h('b', {}, `노드 ${sels.length}개 고름`),
+            h('div', { class: 'flex gap-2 wrap mt-2' }, [['left', '왼쪽 맞춤'], ['top', '위 맞춤'], ['hcenter', '가로 가운데'], ['vcenter', '세로 가운데'], ['hdist', '가로 고르게'], ['vdist', '세로 고르게']].map(([k, t]) => h('button', { class: 'btn xs', onclick: () => align(k) }, t))),
+            h('div', { class: 'flex gap-2 wrap mt-2' }, h('button', { class: 'btn xs', onclick: dupSel }, '복제'), h('button', { class: 'btn xs', onclick: () => ctx.copy() }, '복사'), h('button', { class: 'btn xs', onclick: saveSnippet }, '조각으로 저장'), h('button', { class: 'btn xs danger', onclick: delSel }, '삭제')))
+          : sel && ST ? h('div', { class: 'cmp-card' },
+            h('div', { class: 'hstack mb-2' }, h('b', { class: 'grow' }, ST.name), h('span', { class: 'badge', title: '출력 종류' }, C.PORT_TYPES[ST.out]),
+              sel.type !== 'out' ? h('button', { class: 'btn xs', onclick: dupSel }, '복제') : null,
+              sel.type !== 'out' ? h('button', { class: 'btn xs danger', onclick: delSel }, '삭제') : null),
+            ST.desc ? h('div', { class: 'hint mb-2' }, ST.desc) : null,
+            ST.params.length ? ST.params.map(q => paramEl(sel, q)) : h('small', { class: 'hint' }, sel.type === 'out' ? '이 노드에 이어진 그림이 결과입니다.' : '정할 값이 없습니다.'))
+          : sel ? h('div', { class: 'cmp-card' }, h('b', {}, '모르는 노드: ' + sel.type), h('p', { class: 'hint' }, '이 판의 편집기에는 없는 노드입니다. 값 · 연결은 그대로 저장됩니다 (지우기만 할 수 있음).'), h('pre', { class: 'mono fs-xs' }, JSON.stringify(sel.p || {}, null, 1)), h('button', { class: 'btn xs danger', onclick: delSel }, '삭제'))
+          : h('div', { class: 'cmp-card hint' }, '노드를 누르면 값을 고칩니다. 빈 곳을 끌면 여러 개를 고르고, 선을 누르면 연결이 끊깁니다. 빈 곳을 두 번 누르면 노드를 찾아 넣습니다.'),
+          h('div', { class: 'cmp-card' },
+            h('b', {}, '그림 설정 · 저장 · 내보내기'),
+            PDM.ui.row(F.text(K, ['list', idx, 'name'], { label: '이름', rerender: true }), F.num(K, ['list', idx, 'w'], { label: '가로 (px)', int: true, min: 1, max: 1024, rerender: true }), F.num(K, ['list', idx, 'h'], { label: '세로 (px)', int: true, min: 1, max: 1024, rerender: true })),
+            PDM.ui.row(F.num(K, ['list', idx, 'frames'], { label: '프레임 수 (1 = 정지)', int: true, min: 1, max: 64, def: 1, rerender: true }), F.num(K, ['list', idx, 'fps'], { label: '초당 프레임', int: true, min: 1, max: 60, def: 8, rerender: true }), F.num(K, ['list', idx, 'cols'], { label: '시트 한 줄 칸 수 (0 = 한 줄)', int: true, min: 0, max: 64, def: 0 })),
+            F.text(K, ['list', idx, 'out'], { label: '저장할 파일 (프로젝트 assets/ 아래 .png)', placeholder: `assets/compose/${gr.id}.png`, rerender: true }),
+            (() => { const p = C.checkOutPath(outPath()); return p.length ? h('div', { class: 'c-bad fs-sm' }, '⛔ ' + p.join(' · ')) : h('div', { class: 'hint fs-sm' }, `→ ${outPath()}` + ((data().written || {})[outPath()] === gr.id ? ' (이 그래프가 만든 파일)' : '')); })(),
+            h('div', { class: 'flex gap-2 wrap mt-3' },
+              h('button', { class: 'btn pri', onclick: savePng }, nFrames() > 1 ? '시트 PNG 로 저장' : 'PNG 로 저장'),
+              nFrames() > 1 ? h('button', { class: 'btn', title: '프레임마다 PNG 한 장 (<이름>_frames/)', onclick: saveSeq }, 'PNG 시퀀스') : null,
+              nFrames() > 1 ? h('button', { class: 'btn', title: '움직이는 그림 한 장 (미리 보기 · 공유용)', onclick: saveApng }, 'APNG') : null,
+              h('button', { class: 'btn', title: '씨앗을 바꾼 여러 장을 한 시트로 (타일 변형 · 랜덤 오브젝트)', onclick: saveVariants }, '변형 시트…'),
+              h('button', { class: 'btn', title: '저장한 뒤 픽셀 편집기로 열어 손으로 다듬습니다', onclick: async () => { const r = await savePng(); if (!r) return; const o = await PDM.editPixelsModal('다듬기 — ' + gr.name, outPath(), gr.w, gr.h); if (o) PDM.assets.invalidate(o); } }, '저장하고 다듬기…')),
+            h('div', { class: 'fl mt-3' }, '게임 리소스로 바로 넣기'),
+            h('div', { class: 'flex gap-2 wrap mt-1' }, h('button', { class: 'btn sm', onclick: toProp }, '📦 오브젝트 그림'), h('button', { class: 'btn sm', onclick: toItem }, '🎁 아이템 그림'), h('button', { class: 'btn sm', onclick: toTiles }, '▦ 타일셋 칸'), h('button', { class: 'btn sm', onclick: toEffect }, '🎇 이펙트 알갱이'), h('button', { class: 'btn sm', onclick: toFilter }, '🌫 화면 필터 층')),
+            h('small', { class: 'hint' }, '결과는 프로젝트 assets/ 아래에만 저장합니다 (게임 원본 그림은 덮어쓰지 않음). 이 그래프가 만든 적 없는 파일을 덮어쓸 때는 쓰는 곳과 함께 묻습니다.')));
+      }
+      // ================= 왼쪽: 노드 목록 · 예제 · 조각
+      const favs = () => LS.get('fav', []);
+      function quickAdd(x, y) {
+        const inp = h('input', { type: 'search', placeholder: '노드 찾기 (이름 · 설명)', style: { width: '100%' } }), res = h('div', { class: 'cmp-qlist' });
+        const fill = () => { res.innerHTML = ''; const q = inp.value.trim().toLowerCase(); Object.values(TYPES).filter(T => T.id !== 'out' && (!q || (T.name + ' ' + (T.desc || '') + ' ' + T.cat + ' ' + T.id).toLowerCase().includes(q))).slice(0, 40)
+          .forEach(T => res.append(h('button', { class: 'btn xs', onclick: () => { PDM.ui.closeTop(); addNode(T.id, x, y); } }, `${T.cat} · ${T.name}`))); };
+        inp.oninput = fill; fill(); PDM.ui.modal('노드 넣기', h('div', { style: { minWidth: '360px' } }, inp, res), [['닫기', null]]); setTimeout(() => inp.focus(), 30);
+      }
+      function addNode(type, x, y) { const id = nid(); st.sel = [id];
+        const sx = x !== undefined ? x : (scroll.scrollLeft / st.gz + 60), sy = y !== undefined ? y : (scroll.scrollTop / st.gz + 60);
+        edit('노드 추가', g => { g.nodes.push({ id, type, x: Math.round(sx / 10) * 10, y: Math.round(sy / 10) * 10, p: {} }); }); }
+      async function saveSnippet() { const sg = subgraph(st.sel); if (!sg.nodes.length) { toast('조각으로 저장할 노드를 고르세요', 'bad'); return; }
+        const name = await PDM.ui.prompt('조각 이름', `조각 ${((data().snippets) || []).length + 1}`); if (!name) return;
+        const x0 = Math.min(...sg.nodes.map(n => n.x || 0)), y0 = Math.min(...sg.nodes.map(n => n.y || 0)); sg.nodes.forEach(n => { n.x -= x0; n.y -= y0; });
+        store.edit(K, '조각 저장', r => { r.snippets = r.snippets || []; r.snippets.push(Object.assign({ id: 's' + Date.now().toString(36), name }, sg)); }); toast('조각을 저장했습니다 — 왼쪽 "조각"에서 다른 그래프에도 넣을 수 있습니다'); }
+      const lib = h('div', { class: 'cmp-lib' + (st.left ? '' : ' closed') });
+      function drawLib() {
+        lib.innerHTML = '';
+        const q = h('input', { type: 'search', class: 'cmp-search', placeholder: '노드 찾기…', value: st.q });
+        let tm = 0; q.oninput = () => { clearTimeout(tm); tm = setTimeout(() => { st.q = q.value; drawLib(); const s2 = lib.querySelector('.cmp-search'); if (s2) { s2.focus(); s2.setSelectionRange(s2.value.length, s2.value.length); } }, 150); };
+        const fv = favs(), term = st.q.trim().toLowerCase();
+        const match = T => !term || (T.name + ' ' + (T.desc || '') + ' ' + T.cat + ' ' + T.id).toLowerCase().includes(term);
+        const item = T => h('div', { class: 'cmp-libitem', title: (T.desc || T.name) + `\n입력: ${T.ins.map(x => C.PORT_TYPES[x.type]).join(', ') || '없음'} · 출력: ${C.PORT_TYPES[T.out]}` },
+          h('button', { class: 'cmp-star' + (fv.includes(T.id) ? ' on' : ''), title: '즐겨찾기', onclick: () => { const f = favs(); LS.set('fav', f.includes(T.id) ? f.filter(x => x !== T.id) : f.concat(T.id)); drawLib(); } }, fv.includes(T.id) ? '★' : '☆'),
+          h('button', { class: 'cmp-add', onclick: () => addNode(T.id) }, h('span', { class: 'cmp-pt', style: { background: PCOL[T.out] } }), T.name));
+        const types = Object.values(TYPES).filter(T => T.id !== 'out');
+        lib.append(q);
+        if (fv.length && !term) lib.append(h('div', { class: 'fl mt-2' }, '★ 즐겨찾기'), ...types.filter(T => fv.includes(T.id)).map(item));
+        const cats = {}; types.filter(match).forEach(T => (cats[T.cat] = cats[T.cat] || []).push(T));
+        for (const [c, l] of Object.entries(cats)) { const open = term || st.cat === c || !st.cat; lib.append(h('details', { open }, h('summary', { onclick: () => { st.cat = st.cat === c ? '' : c; } }, `${c} (${l.length})`), ...l.map(item))); }
+        if (!Object.keys(cats).length) lib.append(h('div', { class: 'hint' }, '찾는 노드가 없습니다'));
+        lib.append(templateBox(gr));
+        const sn = data().snippets || [];
+        lib.append(h('details', { open: !!sn.length }, h('summary', {}, `조각 (${sn.length})`), sn.length ? sn.map(s => h('div', { class: 'cmp-libitem' }, h('button', { class: 'cmp-add', title: '이 그래프에 넣기', onclick: () => insert(s, scroll.scrollLeft / st.gz + 60, scroll.scrollTop / st.gz + 60, '조각 넣기') }, `🧩 ${s.name} (${s.nodes.length})`),
+          h('button', { class: 'cmp-star', title: '조각 지우기', onclick: async () => { if (await PDM.ui.confirm(`조각 「${s.name}」 을(를) 지울까요?`)) store.edit(K, '조각 삭제', r => { r.snippets = (r.snippets || []).filter(x => x.id !== s.id); }); } }, '×')))
+          : h('div', { class: 'hint' }, '노드를 여러 개 고르고 "조각으로 저장" 하면 다른 그래프에도 넣을 수 있습니다.')));
+      }
+      // ================= 위쪽 도구 줄
+      const tb = (label, title, fn, cls) => h('button', { class: 'btn sm ' + (cls || ''), title, onclick: fn }, label);
+      const autoC = h('input', { type: 'checkbox', checked: st.auto }); autoC.onchange = () => { st.auto = autoC.checked; LS.set('auto', st.auto); if (st.auto) recompute(); };
+      const saveC = h('input', { type: 'checkbox', checked: LS.get('autosave', false) }); saveC.onchange = () => { LS.set('autosave', saveC.checked); if (saveC.checked) toast('자동 저장: 노드 합성기를 고치고 4초 뒤 프로젝트 전체를 저장합니다'); };
+      zoomLbl = h('span', { class: 'mono fs-sm' }, Math.round(st.gz * 100) + '%');
+      const toolbar = h('div', { class: 'cmp-toolbar' },
+        tb('◧', '노드 목록 열기 · 닫기', () => { st.left = !st.left; LS.set('left', st.left); lib.classList.toggle('closed', !st.left); }),
+        tb('▶ 계산', '지금 그래프를 계산 (자동 계산을 끈 때)', () => recompute(true), 'pri'), tb('■ 멈춤', '계산 · 재생 멈춤', () => { stopReq = true; setPlay(false); }),
+        h('label', { class: 'check', title: '값을 바꾸면 바로 다시 계산' }, autoC, '자동 계산'),
+        h('span', { class: 'cmp-sep' }),
+        tb('↶', '실행 취소 (Ctrl+Z)', () => { const l = store.undo(); if (l) toast('실행 취소: ' + l); }), tb('↷', '다시 실행 (Ctrl+Y)', () => { const l = store.redo(); if (l) toast('다시 실행: ' + l); }),
+        h('span', { class: 'cmp-sep' }),
+        tb('−', '축소', () => setGz(st.gz / 1.2)), zoomLbl, tb('+', '확대', () => setGz(st.gz * 1.2)), tb('⤢ 맞춤', '모든 노드가 보이게 (F)', fit), tb('▤ 정리', '실행 순서대로 열을 맞춰 놓기', tidy),
+        h('span', { class: 'cmp-sep' }),
+        tb('＋ 노드', '노드 찾아 넣기 (빈 곳 두 번 누르기)', () => quickAdd()), tb('⧉ 복사', '고른 노드 복사 (Ctrl+C)', () => ctx.copy()), tb('📋 붙여넣기', '복사한 노드 붙여넣기 (Ctrl+V)', async () => { const c = await PDM.clip.get(); if (!c || ctx.paste(c) === false) toast('붙여 넣을 노드가 없습니다', 'bad'); }),
+        tb('🧩 조각으로', '고른 노드를 조각으로 저장 (다른 그래프에서 다시 씀)', saveSnippet),
+        h('span', { class: 'cmp-sep' }),
+        h('label', { class: 'check', title: '노드 합성기를 고치고 4초 뒤 프로젝트를 저장' }, saveC, '자동 저장'),
+        tb('◨', '미리보기 · 값 패널 열기 · 닫기', () => { st.right = !st.right; LS.set('right', st.right); side.classList.toggle('closed', !st.right); }));
+
+      const onStore = (k2) => { if (k2 === 'project' || !area.isConnected) return; };
+      ctx.onDispose(() => { removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp); removeEventListener('keydown', onKey); removeEventListener('keyup', onKey); if (playTimer) clearInterval(playTimer); stopReq = true; void onStore; });
+      drawLib(); drawSide();
+      setTimeout(() => { if (area.isConnected) { recompute(); if (st.play) setPlay(true); } }, 0);   // 화면에 붙은 뒤 계산
+      const root = h('div', { class: 'editor cmp-editor' }, h('h2', {}, '🧩 노드 합성기'), intro, ops.bar(gr), head, toolbar, h('div', { class: 'cmp-main' }, lib, scroll, side));
+      return root;
     }
   });
+
+  /** 예제 상자 — 새 그래프로 만들기 (왼쪽 목록 아래 · 그래프가 없을 때) */
+  function templateBox(gr) {
+    return h('details', { open: !gr }, h('summary', {}, `예제 그래프 (${Object.keys(C.TEMPLATES).length})`),
+      ...Object.entries(C.TEMPLATES).map(([k, t]) => h('div', { class: 'cmp-libitem', title: t.desc },
+        h('button', { class: 'cmp-add', onclick: async () => { const id = ((await PDM.ui.prompt('새 그래프 id (영문 · 숫자)', 'tpl_' + k)) || '').trim().replace(/[^A-Za-z0-9_]/g, '_'); if (!id) return;
+          if (list().some(x => x.id === id)) { toast('이미 있는 id 입니다: ' + id, 'bad'); return; }
+          extOn(); const g = make(id, 'tpl:' + k); store.edit(K, '예제 그래프 추가', r => { r.list = r.list || []; r.list.push(g); }); ops.show(id); } }, '✨ ' + t.name))));
+  }
 })();
