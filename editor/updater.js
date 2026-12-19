@@ -30,7 +30,7 @@ function get(url, hops = 0) {
       if ([301, 302, 303, 307, 308].includes(r.statusCode) && r.headers.location) { r.resume(); return get(new URL(r.headers.location, url).toString(), hops + 1).then(res, rej); }
       const chunks = []; r.on('data', b => chunks.push(b));
       r.on('end', () => { const body = Buffer.concat(chunks);
-        if (r.statusCode !== 200) return rej(new Error(r.statusCode === 403 ? 'GitHub 요청 한도를 넘었습니다. 잠시 뒤에 다시 해 보세요 (HTTP 403)' : r.statusCode === 404 ? 'GitHub 저장소를 찾지 못했습니다 (HTTP 404)' : 'GitHub 응답 오류: HTTP ' + r.statusCode));
+        if (r.statusCode !== 200) return rej(new Error(r.statusCode === 403 ? 'GitHub 요청 한도를 넘었습니다. 잠시 뒤에 다시 해 보세요 (HTTP 403)' : r.statusCode === 404 ? 'GitHub 저장소를 찾지 못했습니다 (HTTP 404). 비공개 저장소라면 내려받기(zip) 업데이트는 되지 않습니다 — git 으로 받은(clone) 폴더에서 로그인한 git 으로 업데이트하거나, 저장소 페이지에서 새로 받아 주세요' : 'GitHub 응답 오류: HTTP ' + r.statusCode));
         res(body); });
       r.on('error', rej);
     });

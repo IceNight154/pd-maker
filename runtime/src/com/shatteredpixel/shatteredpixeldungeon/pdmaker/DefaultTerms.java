@@ -1,4 +1,4 @@
-/* 자동 생성 파일 — tools/gen_terms_java.js 로 만듭니다. 직접 고치지 마세요.
+/* 자동 생성 파일 — tools/data/gen_terms_java.js 로 만듭니다. 직접 고치지 마세요.
  * 에디터 기본 용어(terms.js). 프로젝트의 terms.json 에 같은 키가 있으면 그쪽이 우선입니다. */
 package com.shatteredpixel.shatteredpixeldungeon.pdmaker;
 
